@@ -10,15 +10,35 @@ to take on the clock.
 
 ## In season: the waiver board on your phone, no PC needed
 
-The draft is done, so the part that matters now is waivers. `waivers.py`
-scores every free agent against **your own weakest starter** and lists claims
-in the order to submit them. Three ways to look at it:
+The draft is done, so the part that matters now is waivers. For every free
+agent the board tries **every same-position player you own as the drop**,
+re-picks your best legal XI for each of the next 6 gameweeks with and without
+the swap, and keeps the drop that costs least. Claims are listed in the order
+to submit them. Three ways to look at it:
 
 | | Command | Where it runs |
 |---|---|---|
 | Desktop page | `py draft.py waivers` | your PC, `localhost:8787` |
 | Phone page over Wi-Fi | `py draft.py mobile` | your PC, phone on the same Wi-Fi |
 | Phone page, hosted | GitHub Actions runs `py draft.py publish` | GitHub, from anywhere |
+
+### How a claim is scored
+
+- **Gain** = decay-weighted points your best XI adds per week over the next 6
+  GWs. A claim that would only sit on your bench scores near zero.
+- **Drop** is chosen per claim, not per position. A starter serving a short
+  ban keeps the value of the games after it, so he is kept over a bench
+  player. Near-ties (two bench players both costing almost nothing) go to
+  keeping whoever is better when fit.
+- **Role** blends season start rate with the last 6 gameweeks ("started 1 of
+  last 6"). Sub appearances count fully as lost-his-place; an explained run of
+  absences (currently injured or banned) is ignored.
+- **Players who left the league** (FPL status "u", "Has joined ...") never
+  appear as claims, and are first to drop if you own one.
+- Fixture difficulty scales each week modestly; doubles add, blanks zero.
+
+`py waiver_test.py` replays the GW13 board (Watkins, Delap's ban, Wissa
+benched) as a regression test.
 
 ### The hosted one (set up once, then forget it)
 
@@ -466,6 +486,7 @@ python3 draft.py --snapshot mock_snapshot.json --teams 8 live
 | `serve.py` | local server + API proxy for live mode |
 | `season.py` | in-season projections and gain-over-your-starter scoring |
 | `waivers.py` | the desktop waiver page |
+| `waiver_test.py` | regression test for the waiver model |
 | `mobile.py` | the phone waiver page, Wi-Fi and GitHub-hosted |
 | `news.py` | headlines from open RSS feeds for the player sheet |
 | `.github/workflows/waivers.yml` | the scheduled GitHub build |

@@ -544,7 +544,7 @@ def main() -> None:
                       f"{t['gain']:>+7.1f}")
             print(f"\n  YOUR SQUAD, weakest first")
             print("  " + "-" * 74)
-            for p in drop_candidates(players, mine_now):
+            for p in drop_candidates(players, mine_now, owned):
                 print(f"  {p.name:<20.20}{p.pos:<5}{p.team_short:<5}"
                       f"{p.proj_week:>7.1f}{p.start_rate:>6.0%}{p.form:>6.1f}"
                       f"  {int(p.season_points)} pts")

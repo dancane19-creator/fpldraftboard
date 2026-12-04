@@ -149,6 +149,12 @@ class Player:
     back_gw: int | None = None         # first GW available again, if flagged
     misses: int = 0                    # GWs missed within the drop horizon
     proj_horizon: float = 0.0          # points over the next few gameweeks
+    recent_n: int = 0                  # finished GWs in the recent window
+    recent_starts: int = 0             # starts within that window
+    recent_subs: int = 0               # off-the-bench appearances in it
+    role_rate: float = 0.0             # start rate the projection actually uses
+    weeks: list[float] = field(default_factory=list)  # per-GW proj, drop horizon
+    left: bool = False                 # no longer at a Premier League club
     headlines: list[dict] = field(default_factory=list)  # from news.py
     proj: float = 0.0            # projected season points
     vorp: float = 0.0
@@ -240,6 +246,25 @@ def _defcon_points(season: dict, minutes: int | None) -> float | None:
     return None
 
 
+# FPL marks a player who has left the league as status "u" with a note like
+# "Has joined Al Hilal permanently" or "...on loan for the rest of the season".
+# He stays in the player list all season, so without this he keeps turning up
+# as a free agent on his preseason projection.
+_LEFT_RE = re.compile(r"\b(has joined|joined .* (permanently|on loan)|"
+                      r"left the club|has left|released|transferred|"
+                      r"contract (terminated|expired)|retired)\b", re.I)
+
+
+def has_left(status: str, news: str) -> bool:
+    """True when FPL says he is gone, not merely injured or suspended."""
+    if (status or "a").lower() != "u":
+        return False
+    # Any "u" is unavailable to score, but only some are departures. A "u"
+    # with no note at all is almost always a departure too (FPL clears the
+    # note later in the season), so treat silence as gone.
+    return not news or bool(_LEFT_RE.search(news))
+
+
 def _availability(status: str, chance) -> tuple[float, list[str]]:
     """Turn injury/suspension fields into a 0-1 multiplier plus a note."""
     flags: list[str] = []
@@ -292,7 +317,9 @@ def build_players(snap: dict) -> list[Player]:
     # Classic feed keyed by the stable cross-game player code.
     classic_by_code = {e["code"]: e for e in classic.get("elements", [])}
     fdr_by_team = next_fixtures(snap)
-    fix_by_team = next_fixture_details(snap)
+    # Eight ahead, not five: a drop is permanent, so the swap model looks
+    # past a two-match ban. The phone still only shows the first five.
+    fix_by_team = next_fixture_details(snap, n=8)
 
     players: list[Player] = []
     for e in draft.get("elements", []):
@@ -348,8 +375,11 @@ def build_players(snap: dict) -> list[Player]:
             chance_next=(float(chance_raw) if chance_raw is not None else None),
             news_added=e.get("news_added") or "",
             flags=flags,
+            left=has_left(e.get("status", "a"), e.get("news", "") or ""),
         ))
     for p in players:
+        if p.left:
+            p.flags = ["LEFT"] + [f for f in p.flags if f != "unavailable"]
         p.fdr_avg = (sum(p.fdr) / len(p.fdr)) if p.fdr else 3.0
     _estimate_start_pct(players)
     return players

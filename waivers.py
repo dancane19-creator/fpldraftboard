@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 
 from model import SQUAD_LIMITS, Player
+from season import HORIZON_GWS, drop_costs, drop_order, waiver_targets
 
 TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -153,10 +154,10 @@ TEMPLATE = r"""<!DOCTYPE html>
         <div class="sub">Claims process in order. If number one is already taken
           by another manager, the claim falls through to number two automatically
           - so the best player available costs nothing to rank first, even if
-          he's likely to get sniped. Gain is expected points per week versus
-          your weakest <em>starter</em> at that position (beating your bench
-          changes nothing), already discounted for how likely each player is to
-          actually start.</div>
+          he's likely to get sniped. Gain is what your best XI adds per week
+          over the next __H__ gameweeks with the swap made, using whichever
+          same-position drop costs least (bans, injuries, recent starts and
+          fixtures included).</div>
         <div class="needs" id="needs"></div>
         <div id="claims"></div>
       </div>
@@ -212,10 +213,10 @@ function replName(pos){
   const n = Math.min(STARTERS[pos]||3, g.length);
   return g[n-1].n;
 }
-/* Who makes way: lowest projection over the next month, so a man back next
-   week is not dropped ahead of a fit passenger. */
+/* Who makes way: cheapest to lose over the horizon (Python's drop cost), so
+   a starter serving a short ban is kept over a bench passenger. */
 function weakestAt(pos){
-  const g = mySquad().filter(p=>p.pos===pos).sort((a,b)=>(a.p4??a.pw*4)-(b.p4??b.pw*4)||a.pw-b.pw);
+  const g = mySquad().filter(p=>p.pos===pos).sort((a,b)=>(a.c??99)-(b.c??99)||a.p4-b.p4);
   return g[0]||null;
 }
 
@@ -223,10 +224,12 @@ function stCls(r){ return r>=0.85?"hi":r>=0.5?"mid":"lo"; }
 /* Starter confidence: is this a nailed starter, a rotation risk, or a bench
    player, factoring in injury/suspension availability alongside start rate. */
 function tier(p){
+  if(p.lf) return {label:"Left the league",cls:"lo"};
   if(p.f&&p.f.includes("NEW")) return {label:"New / unproven",cls:"mid"};
   if(p.ch<0.75) return {label:"Doubtful",cls:"lo"};
-  if(p.sr>=0.85) return {label:"Confirmed starter",cls:"hi"};
-  if(p.sr>=0.5)  return {label:"Rotation risk",cls:"mid"};
+  const r=p.rr??p.sr;
+  if(r>=0.85) return {label:"Confirmed starter",cls:"hi"};
+  if(r>=0.5)  return {label:"Rotation risk",cls:"mid"};
   return {label:"Bench / fringe",cls:"lo"};
 }
 function tierBadge(p){ const t=tier(p); return `<span class="tier ${t.cls}">${t.label}</span>`; }
@@ -259,8 +262,11 @@ function render(){
   let free = PLAYERS.filter(p=>!owned.has(p.i));
   if(posFilter) free = free.filter(p=>p.pos===posFilter);
 
-  const rows = free.map(p=>({
-    p, gain: p.pw - (repl[p.pos]||0), pinned: pinned.has(p.i)
+  // Scored in Python by season.waiver_targets: every same-position drop is
+  // tried against your best XI over the horizon. Players with no score (left
+  // the league) are not claimable and are skipped.
+  const rows = free.filter(p=>p.g!=null).map(p=>({
+    p, gain: p.g, pinned: pinned.has(p.i)
   }));
   // Pinned first, then by what they actually add (pw is already discounted
   // for start/rotation risk, so this doubles as "most valuable given need").
@@ -268,7 +274,7 @@ function render(){
   const top = rows.slice(0,14);
 
   document.getElementById("claims").innerHTML = top.length ? top.map((r,i)=>{
-    const p=r.p, drop=weakestAt(p.pos);
+    const p=r.p, drop=p.d?{n:p.d}:weakestAt(p.pos);
     const cls = r.gain>0?"pos-good":"pos-bad";
     const top1 = (i===0 && !r.pinned)
       ? `<div class="top1note">Free claim - if he's already gone this falls
@@ -281,12 +287,11 @@ function render(){
           <button class="pinbtn" data-pin="${p.i}">${r.pinned?"unpin":"pin"}</button>
         </div>
         <div class="sub2">${p.pos} &middot; ${p.tm} &middot;
-          <span class="st ${stCls(p.sr)}">${Math.round(p.sr*100)}% start rate</span>
+          <span class="st ${stCls(p.rr??p.sr)}">${p.rn>=2?`started ${p.rs} of last ${p.rn}`:Math.round(p.sr*100)+"% start rate"}</span>
           &middot; ${p.pw.toFixed(1)} pts/wk &middot; form ${p.fm.toFixed(1)}
           ${flags(p)}${fdrHtml(p)}</div>
-        <div class="drop">upgrades on <b>${replName(p.pos)}</b>
-          (${(repl[p.pos]||0).toFixed(1)} pts/wk, your weakest starting ${p.pos})
-          &middot; roster spot from <b>${drop?drop.n:"-"}</b></div>
+        <div class="drop">drop <b>${drop?drop.n:"-"}</b>${p.dw?` (${p.dw})`:""}
+          &middot; next GW ${p.gn>0?"+":""}${(p.gn||0).toFixed(1)}</div>
         ${top1}
       </div>
       <div class="gain">
@@ -389,9 +394,21 @@ setInterval(pollLeague, 120000);
 
 def build(players: list[Player], my_ids: set[int], owned: set[int],
           mine: set[int], gw: int, sample: bool = False) -> str:
+    tg = {t["p"].draft_id: t for t in waiver_targets(players, owned, mine)}
+    sq = [p for p in players if p.draft_id in mine]
+    cost = drop_costs(sq, [p for p in players if p.draft_id not in owned])
+    order = {p.draft_id: k for k, p in enumerate(drop_order(sq, cost))}
     rows = []
     for p in players:
+        t = tg.get(p.draft_id)
+        d = t["drop"] if t else None
         rows.append({
+            "g": round(t["gain"], 2) if t else None,
+            "gn": round(t["gain_next"], 2) if t else None,
+            "d": d.name if d else "", "dw": t["drop_why"] if t else "",
+            "c": order.get(p.draft_id),
+            "rr": round(p.role_rate, 2), "rs": p.recent_starts, "rn": p.recent_n,
+            "lf": p.left,
             "i": p.draft_id, "n": p.name, "pos": p.pos, "tm": p.team_short,
             "pw": round(p.proj_week, 2), "sr": round(p.start_rate, 2),
             "p4": round(getattr(p, "proj_horizon", p.proj_week * 4), 2),
@@ -413,4 +430,5 @@ def build(players: list[Player], my_ids: set[int], owned: set[int],
             .replace("__OWNED__", json.dumps(sorted(owned)))
             .replace("__MINE__", json.dumps(sorted(mine)))
             .replace("__GW__", str(gw))
-            .replace("__BANNER__", banner))
+            .replace("__BANNER__", banner)
+            .replace("__H__", str(HORIZON_GWS)))

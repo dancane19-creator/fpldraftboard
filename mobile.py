@@ -39,7 +39,8 @@ from datetime import datetime, timezone
 
 from fpl_data import _get_json, fetch_all
 from model import SQUAD_LIMITS, Player, build_players, project
-from season import current_event, enrich, waiver_targets
+from season import (HORIZON_GWS, current_event, drop_costs, drop_order, enrich, lineup,
+                    waiver_targets)
 import sync as sync_mod
 
 # Who you would actually field. Same shape as season.my_replacement uses.
@@ -82,6 +83,12 @@ def _row(p: Player) -> dict:
         "pw": round(p.proj_week, 2), "pf": round(getattr(p, "proj_fit", p.proj_week), 2),
         "p4": round(getattr(p, "proj_horizon", p.proj_week * 4), 2),
         "sr": round(p.start_rate, 2),
+        # Role: blended start rate the projection uses, plus the raw recent
+        # window it was read from ("started 2 of last 6").
+        "rr": round(getattr(p, "role_rate", p.start_rate), 2),
+        "rs": int(getattr(p, "recent_starts", 0)),
+        "rn": int(getattr(p, "recent_n", 0)),
+        "lf": bool(getattr(p, "left", False)),
         "fm": round(p.form, 1), "tp": int(p.season_points),
         "mn": int(p.season_minutes), "st": int(p.season_starts),
         "fdr": p.fdr[:5], "nx": p.next_fix[:5], "f": flags,
@@ -127,54 +134,44 @@ def build_payload(players: list[Player], snap: dict, my_ids: set[int],
     by_id = {p.draft_id: p for p in players}
     squad = [by_id[i] for i in mine if i in by_id]
 
-    # Your squad by position, best first, with the starter line drawn and the
-    # weakest starter marked because that is who every claim is scored against.
-    squad_rows, xi_total, repl_name = [], 0.0, {}
+    # Your squad by position, best first. "Starter" is next gameweek's best
+    # legal XI (so a suspended man shows on the bench), and the player marked
+    # at each position is the one it costs least to lose over the horizon.
+    _, xi_ids = lineup([(p.proj_week, p.pos, p.draft_id) for p in squad]) \
+        if squad else (0.0, set())
+    xi_total = sum(p.proj_week for p in squad if p.draft_id in xi_ids)
+    free_now = [p for p in players if p.draft_id not in owned]
+    cost = drop_costs(squad, free_now) if squad else {}
+    cheapest = {}
+    for p in drop_order(squad, cost):
+        cheapest.setdefault(p.pos, p)
+    squad_rows = []
     for pos in POS_ORDER:
         g = sorted([p for p in squad if p.pos == pos],
-                   key=lambda x: x.proj_week, reverse=True)
-        n = min(STARTERS[pos], len(g))
-        for k, p in enumerate(g):
+                   key=lambda x: (x.draft_id not in xi_ids, -x.proj_horizon))
+        for p in g:
             r = _row(p)
-            r["starter"] = k < n
-            r["repl"] = (k == n - 1)          # weakest starter at this position
-            if r["starter"]:
-                xi_total += p.proj_week
-            if r["repl"]:
-                repl_name[pos] = p.name
+            r["starter"] = p.draft_id in xi_ids
+            r["repl"] = cheapest.get(pos) is p   # first to go at this position
+            r["cost"] = round(cost.get(p.draft_id, 0.0), 2)
             squad_rows.append(r)
-    # Who makes way: the lowest projection over the next month, so a man who
-    # is back next week is not dropped ahead of a fit passenger, and a man
-    # out until November is.
-    drop_name, drop_why = {}, {}
-    for pos in POS_ORDER:
-        g = sorted([p for p in squad if p.pos == pos],
-                   key=lambda x: (getattr(x, "proj_horizon", x.proj_week * 4),
-                                  x.proj_week))
-        if g:
-            d = g[0]
-            drop_name[pos] = d.name
-            ms = int(getattr(d, "misses", 0))
-            if ms >= 4:
-                drop_why[pos] = "out, no return date" if d.back_gw is None else f"out until GW{d.back_gw}"
-            elif ms > 0:
-                drop_why[pos] = f"misses {ms} more, back GW{d.back_gw}"
-            else:
-                drop_why[pos] = f"{d.proj_week:.1f}/wk"
 
     # Free agents, scored by season.waiver_targets so the phone and the
-    # desktop page never disagree. All of them go over, sorted, so a pin on
-    # someone outside the top of the list still has a row to attach to.
+    # desktop page never disagree. Each carries its own best drop, found by
+    # trying every same-position player you own. All of them go over, sorted,
+    # so a pin on someone outside the top of the list still has a row.
     claims = []
     if squad:
         for t in waiver_targets(players, owned, mine):
             p = t["p"]
             r = _row(p)
             r["gain"] = round(t["gain"], 2)
-            r["over"] = repl_name.get(p.pos, "")
+            r["gn"] = round(t["gain_next"], 2)
             r["repl_pw"] = round(t["replaces"], 2)
-            r["drop"] = drop_name.get(p.pos, "")
-            r["drop_why"] = drop_why.get(p.pos, "")
+            d = t["drop"]
+            r["drop"] = d.name if d else ""
+            r["drop_i"] = d.draft_id if d else None
+            r["drop_why"] = t["drop_why"]
             claims.append(r)
 
     # League header: your team, rank, points and the table.
@@ -219,7 +216,7 @@ def build_payload(players: list[Player], snap: dict, my_ids: set[int],
         "squad": squad_rows,
         "claims": claims,
         "owned": len(owned),
-        "horizon": 4,
+        "horizon": HORIZON_GWS,
         "news": {"at": (news or {}).get("at", 0),
                  "clubs": (news or {}).get("clubs", {}),
                  "sources": (news or {}).get("sources", [])},
@@ -576,9 +573,11 @@ PAGE = r"""<!DOCTYPE html>
   <div class="search"><input id="q" placeholder="Search a free agent to pin" autocomplete="off" autocorrect="off" autocapitalize="off"></div>
   <div class="card">
     <h3>Claim order</h3>
-    <div class="hint">Gain is points per week over your weakest <b>starter</b> at
-      that position. A pinned long shot at #1 costs nothing: if he is gone the
-      claim falls through. Tap a name for details, the star to pin.</div>
+    <div class="hint">Gain is what your <b>best XI</b> adds per week over the
+      next <span class="hz">6</span> gameweeks if you make the swap, using the
+      drop that costs you least (every same-position player is tried, injuries,
+      bans and fixtures included). A pinned long shot at #1 costs nothing: if he
+      is gone the claim falls through. Tap a name for details, the star to pin.</div>
     <div id="claims"></div>
   </div>
 </section>
@@ -586,8 +585,9 @@ PAGE = r"""<!DOCTYPE html>
 <section id="tab-squad" hidden>
   <div class="card">
     <h3>Your squad <span id="sqCount"></span></h3>
-    <div class="hint">Best first. Faded rows are bench. The red row is the
-      weakest starter, which is who every claim is measured against.</div>
+    <div class="hint">Faded rows are bench for next gameweek. The red row at
+      each position is the cheapest to lose over the next <span class="hz">6</span>
+      GWs; the number under each player is what losing him costs your XI per week.</div>
     <div id="squad"></div>
   </div>
 </section>
@@ -629,6 +629,13 @@ function saveCache(){ try{ localStorage.setItem("fpl-mobile-cache",JSON.stringif
 
 function esc(s){ return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function stCls(r){ return r>=0.85?"hi":r>=0.5?"mid":"lo"; }
+/* Role line: the recent window when we have one ("started 2 of last 6"),
+   coloured by the blended rate the projection actually uses. */
+function role(p){
+  const r=p.rr??p.sr;
+  const t=p.rn>=2?`${p.rs}/${p.rn} recent starts`:`${Math.round(p.sr*100)}% start`;
+  return `<span class="st ${stCls(r)}">${t}</span>`;
+}
 function fdr(p){ return (p.fdr&&p.fdr.length)?`<span class="fdr" aria-label="next fixtures">`+
   p.fdr.map(d=>`<i class="d${d}">${d}</i>`).join("")+`</span>`:""; }
 /* FPL's availability, as a pill. Healthy needs both the letter and the
@@ -637,6 +644,7 @@ function avail(p){
   const pn=p.pn==null?1:p.pn, av=p.av||"a";
   if(av==="i") return {k:"out",t:"Injured"};
   if(av==="s") return {k:"out",t:"Suspended"};
+  if(p.lf) return {k:"out",t:"Left the league"};
   if(av==="u") return {k:"out",t:"Unavailable"};
   if(av==="n") return {k:"out",t:"Not in squad"};
   if(pn<=0) return {k:"out",t:"Out"};
@@ -694,6 +702,7 @@ function render(){
   else if(!D.squad||!D.squad.length){ b.hidden=false; b.className="banner"; b.textContent="No squad found for your entry. Check --entry with: py draft.py whoami"; }
   else b.hidden=true;
 
+  document.querySelectorAll(".hz").forEach(e=>e.textContent=D.horizon||6);
   renderClaims(); renderSquad(); renderTable();
   document.getElementById("upd").textContent=`board ${ago(D.built)} · data ${D.data_age_h}h old`;
 }
@@ -710,9 +719,9 @@ function renderClaims(){
       <div class="main">
         <div class="nm">${esc(r.n)}${pill(r)}</div>
         <div class="meta">${r.pos} &middot; ${esc(r.tm)} &middot;
-          <span class="st ${stCls(r.sr)}">${Math.round(r.sr*100)}% start</span>
-          &middot; ${r.pw.toFixed(1)}/wk ${flags(r)}${fdr(r)}</div>
-        <div class="why">over <b>${esc(r.over||"nobody")}</b> ${r.repl_pw!=null?`(${r.repl_pw.toFixed(1)}/wk)`:""}${r.drop?` &middot; drop <b>${esc(r.drop)}</b>${r.drop_why?` (${esc(r.drop_why)})`:""}`:""}</div>
+          ${role(r)}
+          &middot; ${r.pf.toFixed(1)}/wk fit ${flags(r)}${fdr(r)}</div>
+        <div class="why">${r.drop?`drop <b>${esc(r.drop)}</b>${r.drop_why?` (${esc(r.drop_why)})`:""}`:"no drop needed"}${r.gn!=null&&Math.abs(r.gn-r.gain)>0.15?` &middot; next GW ${r.gn>0?"+":""}${r.gn.toFixed(1)}`:""}</div>
       </div>
       <div class="gain"><div class="g1 ${r.gain>0?"up":"down"}">${r.gain>0?"+":""}${r.gain.toFixed(1)}</div><div class="g2">pts/wk</div></div>
       <button class="star" data-pin="${r.i}" aria-label="pin">${r.pinned?"★":"☆"}</button>
@@ -727,9 +736,9 @@ function renderSquad(){
     if(!g.length){ html+=`<div class="sq"><span class="sm">none</span></div>`; continue; }
     for(const p of g){
       html+=`<div class="sq ${p.starter?"":"bench"} ${p.repl?"repl":""}" data-id="${p.i}">
-        <div><div class="sn">${esc(p.n)}${pill(p)}${p.repl?`<span class="tag r">claims beat this</span>`:p.starter?"":`<span class="tag">bench</span>`}</div>
-          <div class="sm">${esc(p.tm)} &middot; <span class="st ${stCls(p.sr)}">${Math.round(p.sr*100)}% start</span> &middot; form ${p.fm.toFixed(1)} ${flags(p)}${fdr(p)}</div></div>
-        <div class="sv">${p.pw.toFixed(1)}<small>${p.tp} pts</small></div>
+        <div><div class="sn">${esc(p.n)}${pill(p)}${p.repl?`<span class="tag r">first to drop</span>`:p.starter?"":`<span class="tag">bench</span>`}</div>
+          <div class="sm">${esc(p.tm)} &middot; ${role(p)} &middot; form ${p.fm.toFixed(1)} ${flags(p)}${fdr(p)}</div></div>
+        <div class="sv">${p.pw.toFixed(1)}<small>${p.cost!=null?`costs ${p.cost.toFixed(1)}`:`${p.tp} pts`}</small></div>
       </div>`;
     }
   }
@@ -756,23 +765,24 @@ function openSheet(id){
   const p=findPlayer(id); if(!p) return;
   const a=avail(p);
   const isClaim=p.gain!=null;
-  const drop=(D.squad||[]).find(r=>r.n===p.drop&&r.pos===p.pos);
+  const drop=(D.squad||[]).find(r=>r.i===p.drop_i)||(D.squad||[]).find(r=>r.n===p.drop&&r.pos===p.pos);
+  const H=D.horizon||6;
   const clubNews=((D.news||{}).clubs||{})[p.tm]||[];
   const mine=new Set((p.hl||[]).map(h=>h.u));
   const club=clubNews.filter(h=>!mine.has(h.u)).slice(0,3);
   const availBox = `
     <div class="box"><span class="pill ${a.k}" style="margin:0 6px 0 0">${a.t}</span>
       ${p.nw?esc(p.nw):(a.k==="ok"?"No injury or suspension note from FPL.":"")}
-      <div class="small">${p.pn!=null?`Chance of playing next round: ${Math.round(p.pn*100)}%`:""}${p.bk?` &middot; back for GW${p.bk}${p.ms?` (misses ${p.ms} more)`:""}`:(p.ms>=(D.horizon||4)?" &middot; no return date, treated as out for the next month":"")}${p.na?` &middot; FPL note ${esc(p.na)}`:""}</div>
+      <div class="small">${p.pn!=null?`Chance of playing next round: ${Math.round(p.pn*100)}%`:""}${p.bk?` &middot; back for GW${p.bk}${p.ms?` (misses ${p.ms} more)`:""}`:(p.ms>=(D.horizon||6)?` &middot; no return date, treated as out for the next ${D.horizon||6} GWs`:"")}${p.na?` &middot; FPL note ${esc(p.na)}`:""}</div>
     </div>`;
   const why = isClaim ? `
     <div class="sec"><h4>Why he is here</h4>
-      <div class="box"><b class="${p.gain>0?"up":"down"}">${p.gain>0?"+":""}${p.gain.toFixed(1)} pts/wk</b> over ${esc(p.over||"nobody")}${p.repl_pw!=null?` (${p.repl_pw.toFixed(1)}/wk)`:""}, your weakest starting ${p.pos}.
-        <div class="small">Next ${D.horizon||4} GWs: him ${p.p4.toFixed(1)} vs ${drop?`${esc(drop.n)} ${drop.p4.toFixed(1)}`:"-"}. Roster spot from <b>${esc(p.drop||"-")}</b>${p.drop_why?` (${esc(p.drop_why)})`:""}.</div>
+      <div class="box"><b class="${p.gain>0?"up":"down"}">${p.gain>0?"+":""}${p.gain.toFixed(1)} pts/wk</b> to your best XI over the next ${H} GWs if he comes in for <b>${esc(p.drop||"-")}</b>${p.drop_why?` (${esc(p.drop_why)})`:""}.
+        <div class="small">Next ${H} GWs: him ${p.p4.toFixed(1)} vs ${drop?`${esc(drop.n)} ${drop.p4.toFixed(1)}`:"-"} &middot; next GW alone ${p.gn>0?"+":""}${(p.gn||0).toFixed(1)}. ${p.rn>=2?`Started ${p.rs} of his last ${p.rn}.`:""} Every ${p.pos} you own was tried as the drop; this one costs least.</div>
       </div></div>` : `
     <div class="sec"><h4>On your team</h4>
-      <div class="box">${p.starter?(p.repl?"Your weakest starter at "+p.pos+": every claim at this position is measured against him.":"In your starting XI."):"On your bench."}
-        <div class="small">Next ${D.horizon||4} GWs: ${p.p4.toFixed(1)} pts${p.pf!=null&&Math.abs(p.pf-p.pw)>0.05?` &middot; ${p.pf.toFixed(1)}/wk when fully fit`:""}</div>
+      <div class="box">${p.starter?"In your best XI for next gameweek.":"On your bench for next gameweek."}${p.repl?` Cheapest ${p.pos} to lose.`:""}
+        <div class="small">Losing him costs your XI ${(p.cost||0).toFixed(1)} pts/wk over ${H} GWs &middot; next ${H} GWs: ${p.p4.toFixed(1)} pts${p.pf!=null&&Math.abs(p.pf-p.pw)>0.05?` &middot; ${p.pf.toFixed(1)}/wk when fully fit`:""}${p.rn>=2?` &middot; started ${p.rs} of last ${p.rn}`:""}</div>
       </div></div>`;
   const fixes=(p.nx||[]).map(f=>`<div class="fixrow"><span>GW${f.gw} &middot; ${kick(f.t)}</span><span>${f.h?"vs":"@"} ${esc(f.opp)} <i class="d d${f.d}">${f.d}</i></span></div>`).join("");
   const hl=(p.hl||[]).map(h=>`<a class="hl" href="${esc(h.u)}" target="_blank" rel="noopener">${esc(h.t)}<span class="src">${esc(h.src)} &middot; ${ago2(h.d)}</span></a>`).join("");
@@ -784,7 +794,7 @@ function openSheet(id){
     <div class="who">${p.pos} &middot; ${esc(p.club||p.tm)}${fixLine(p)?` &middot; next: ${fixLine(p)}`:""}</div>
     <div class="kpis">
       <div class="kpi"><b>${p.pw.toFixed(1)}</b><span>proj pts / wk</span></div>
-      <div class="kpi"><b>${Math.round(p.sr*100)}%</b><span>start rate</span></div>
+      <div class="kpi"><b>${p.rn>=2?`${p.rs}/${p.rn}`:Math.round(p.sr*100)+"%"}</b><span>${p.rn>=2?"recent starts":"start rate"} &middot; ${Math.round(p.sr*100)}% season</span></div>
       <div class="kpi"><b>${p.tp}</b><span>season pts &middot; form ${p.fm.toFixed(1)}</span></div>
     </div>
     <div class="sec"><h4>Availability (FPL official)</h4>${availBox}</div>
@@ -816,7 +826,7 @@ const q=document.getElementById("q");
 q.addEventListener("keydown",e=>{
   if(e.key!=="Enter") return;
   const t=q.value.trim().toLowerCase(); if(!t||!D) return;
-  const hit=(D.claims||[]).filter(r=>r.s.includes(t)).sort((a,b)=>b.pw-a.pw)[0];
+  const hit=(D.claims||[]).filter(r=>r.s.includes(t)).sort((a,b)=>b.gain-a.gain)[0];
   if(hit){ pinned.add(hit.i); savePins(); q.value=""; q.blur(); posFilter=null;
     [...document.getElementById("chips").children].forEach((c,i)=>c.classList.toggle("on",i===0)); renderClaims(); }
   else { q.value=""; q.placeholder="No free agent by that name"; setTimeout(()=>q.placeholder="Search a free agent to pin",1800); }
