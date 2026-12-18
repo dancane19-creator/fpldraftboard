@@ -1,14 +1,15 @@
-"""Waiver model regression test, built from the real GW13 board (Dec 2026).
+"""Waiver model regression test, built from the real board (Dec 2026).
 
-Two things went wrong on the live board and are pinned here:
+What went wrong on the live board and is pinned here:
 
-  1. Watkins (status "u", "Has joined Al Hilal permanently") was the #1
-     claim. The zero-minutes fallback gave him his preseason projection and
-     never looked at availability.
-  2. Thomas-Asante was paired with dropping Delap, a nailed starter serving a
-     two-match ban, instead of Wissa, who has lost his place at Newcastle.
-     The drop used a four-week window, so the ban halved Delap's value, and
-     it only knew season-long start rates, so Wissa looked like a regular.
+  GW13  Watkins (status "u", "Has joined Al Hilal permanently") was the #1
+        claim. Thomas-Asante was paired with dropping Delap, a starter on a
+        two-match ban, instead of Wissa, who has lost his place.
+  GW15  O'Nien was paired with dropping Tarkowski (sent off, served a
+        three-match ban, first-choice centre-back) and half the midfield
+        claims with dropping Semenyo (went off injured, missed two, back in
+        the side). Both read as "started 3 of last 6" with no reason. And
+        nothing knew Gomes stands to start more with Goretzka injured.
 
 Run:  py waiver_test.py
 """
@@ -29,7 +30,8 @@ def note(days: int) -> str:
     return d(days).strftime("%d %b").lstrip("0")
 
 
-GW = 13
+GW = 15
+WINDOW = list(range(GW - 7, GW + 1))          # GW8..GW15, as fetch_recent keeps
 EVENTS = [{"id": GW + 1 + k, "deadline_time": f"{d(2 + 7 * k).isoformat()}T11:00:00Z"}
           for k in range(8)]
 
@@ -41,14 +43,30 @@ def fixtures(diffs):
 
 _next_id = [1000]
 
+# Shorthand for a match: S = full start, B = didn't play, s(n) = sub for n
+# minutes, X(n) = started and went off after n, R = started and sent off.
+S = (90, 1)
+B = (0, 0)
 
-def make(name, pos, team, *, mins, starts, pts, recent, status="a",
-         news="", chance=None, proj=0.0, ep=0.0, pid=None, diffs=None,
-         start_pct=0.0, form=0.0):
-    """recent = list of (minutes, starts) for GWs 8..13, oldest first."""
-    if pid is None:
-        _next_id[0] += 1
-        pid = _next_id[0]
+
+def s(n):
+    return (n, 0)
+
+
+def X(n):
+    return (n, 1)
+
+
+R = (60, 1, 1)
+
+
+def make(name, pos, team, *, pts, recent, status="a", news="", chance=None,
+         proj=0.0, ep=0.0, diffs=None, start_pct=0.0, form=0.0, yel=0,
+         rpts=None, season_extra=(0, 0)):
+    """recent: one tuple per gameweek in WINDOW, oldest first.
+    season_extra: (minutes, starts) played before the window."""
+    _next_id[0] += 1
+    pid = _next_id[0]
     p = Player(draft_id=pid, code=pid, name=name, full_name=name, pos=pos,
                team=team, team_short=team, price=6.0, draft_rank=100,
                ep_next=ep, status=status, chance=1.0 if status == "a" else 0.05,
@@ -57,72 +75,115 @@ def make(name, pos, team, *, mins, starts, pts, recent, status="a",
                chance_next=chance, left=has_left(status, news))
     p.next_fix = fixtures(diffs or [3] * 8)
     p.proj, p.start_pct = proj, start_pct
-    p._raw = dict(id=pid, minutes=mins, starts=starts, total_points=pts, form=form)
-    p._recent = recent
+    recent = [tuple(r) + (0,) * (3 - len(r)) for r in recent]
+    assert len(recent) == len(WINDOW), name
+    mins = season_extra[0] + sum(r[0] for r in recent)
+    starts = season_extra[1] + sum(r[1] for r in recent)
+    p._raw = dict(id=pid, minutes=mins, starts=starts, total_points=pts,
+                  form=form, yellow_cards=yel)
+    apps = [r for r in recent if r[0] > 0]
+    per = (rpts if rpts is not None else pts * 0.5) / max(1, len(apps))
+    p._recent = [(m, st, (per if m else 0), red) for m, st, red in recent]
     return p
 
 
-def snapshot(players):
+def snapshot(players, log=None):
     recent = {}
-    for k, g in enumerate(range(GW - 5, GW + 1)):
-        recent[str(g)] = {str(p.draft_id): [m, s, 0]
-                          for p in players for (m, s) in [p._recent[k]]}
+    for k, g in enumerate(WINDOW):
+        recent[str(g)] = {str(p.draft_id): [r[0], r[1], r[2], r[3], 0, 0, 0]
+                          for p in players for r in [p._recent[k]] if r[0] > 0}
     return {"game": {"current_event": GW},
             "draft": {"elements": [p._raw for p in players],
                       "events": {"data": EVENTS}},
-            "recent": recent}
+            "recent": recent, "status_log": log or {}}
 
 
-NAILED = [(90, 1)] * 6
-BENCHED = [(90, 1), (0, 0), (20, 0), (15, 0), (0, 0), (25, 0)]   # 1 of last 6
+ALL8 = [S] * 8
+FULL = (630, 7)                                  # seven starts before GW8
 
 squad = [
-    make("Trafford", "GKP", "MCI", mins=1170, starts=13, pts=64, recent=NAILED),
-    make("Roefs", "GKP", "SUN", mins=1170, starts=13, pts=47, recent=NAILED),
-    make("De Cuyper", "DEF", "BHA", mins=1170, starts=13, pts=90, recent=NAILED),
-    make("Jacquet", "DEF", "REN", mins=1170, starts=13, pts=60, recent=NAILED),
-    make("Ajayi", "DEF", "HUL", mins=1170, starts=13, pts=57, recent=NAILED),
-    make("Kayode", "DEF", "BRE", mins=1080, starts=12, pts=50, recent=NAILED),
-    make("Tarkowski", "DEF", "EVE", mins=1000, starts=11, pts=48, recent=NAILED,
-         status="s", news=f"Suspended until {note(10)}", chance=0),
-    make("O.Dango", "MID", "BRE", mins=850, starts=9, pts=55, recent=NAILED),
-    make("Ayari", "MID", "BHA", mins=1000, starts=11, pts=50, recent=NAILED),
-    make("Ndiaye", "MID", "MCI", mins=1080, starts=12, pts=45, recent=NAILED),
-    make("Cunha", "MID", "MUN", mins=850, starts=9, pts=42, recent=NAILED),
-    make("Semenyo", "MID", "BOU", mins=600, starts=6, pts=28,
-         recent=[(90, 1), (90, 1), (0, 0), (20, 0), (90, 1), (30, 0)]),
-    make("Wissa", "FWD", "NEW", mins=761, starts=8, pts=24, recent=BENCHED, form=1.0),
-    make("McBurnie", "FWD", "SUN", mins=1170, starts=13, pts=62, recent=NAILED,
-         status="s", news=f"Suspended until {note(11)}", chance=0),
-    make("Delap", "FWD", "NFO", mins=910, starts=11, pts=35,
-         recent=[(90, 1), (90, 1), (0, 0), (90, 1), (85, 1), (88, 1)],
-         status="s", news=f"Suspended until {note(10)}", chance=0, form=4.5),
+    make("Trafford", "GKP", "LEE", pts=75, recent=ALL8, season_extra=FULL),
+    make("Roefs", "GKP", "SUN", pts=50, recent=ALL8, season_extra=FULL),
+    make("De Cuyper", "DEF", "BHA", pts=95, recent=ALL8, season_extra=FULL),
+    make("Jacquet", "DEF", "LIV", pts=62, recent=ALL8, season_extra=FULL),
+    make("Ajayi", "DEF", "HUL", pts=60, recent=ALL8, season_extra=FULL),
+    make("Kayode", "DEF", "BRE", pts=50, recent=[S, S, S, s(10), S, S, S, S],
+         season_extra=FULL),
+    # Sent off in GW12, banned GW13-15, fit now with FPL's note cleared.
+    make("Tarkowski", "DEF", "EVE", pts=58, recent=[S, S, S, S, R, B, B, B],
+         season_extra=FULL),
+    make("O.Dango", "MID", "BRE", pts=80, recent=ALL8, season_extra=FULL),
+    make("Cunha", "MID", "MUN", pts=50, recent=[S, S, s(20), S, S, B, S, S],
+         season_extra=(450, 5), status="d", news="Unspecified injury",
+         chance=75),
+    make("Ndiaye", "MID", "MCI", pts=52, recent=ALL8, season_extra=FULL),
+    # Went off after 25' in GW11, missed two, eased back via the bench.
+    make("Semenyo", "MID", "MCI", pts=55, recent=[S, S, S, X(25), B, B, s(30), S],
+         season_extra=FULL),
+    # Villa: rotation player who came on after 7' when Goretzka went off.
+    make("Gomes", "MID", "AVL", pts=40, recent=[s(24), s(12), B, S, S, X(59), s(83), B],
+         season_extra=(330, 4)),
+    make("Delap", "FWD", "NFO", pts=55, recent=[S, S, S, B, S, S, S, S],
+         season_extra=FULL, yel=5),
+    # Lost his place: one start in the window, poor output when he plays.
+    make("Wissa", "FWD", "NEW", pts=25, recent=[S, s(20), B, s(15), B, s(25), B, s(10)],
+         season_extra=FULL, form=1.0, rpts=3),
+    make("McBurnie", "FWD", "HUL", pts=70, recent=ALL8, season_extra=FULL,
+         status="i", news="Thigh injury - Unknown return date", chance=0),
 ]
+
+villa = [
+    make("Kamara", "MID", "AVL", pts=46, recent=ALL8, season_extra=FULL),
+    # Signed mid-season, first game GW9; injured in GW14 and now out.
+    make("Goretzka", "MID", "AVL", pts=24, recent=[B, S, S, S, B, S, X(7), B],
+         status="i", news=f"Hamstring injury - Expected back {note(40)}",
+         chance=0),
+    make("Mbaye", "MID", "AVL", pts=10, recent=[B, s(5), B, B, B, B, B, s(10)]),
+    make("Barkley", "MID", "AVL", pts=12, recent=[B, B, s(10), B, B, B, B, B],
+         season_extra=(200, 2)),
+]
+
 free = [
-    make("Watkins", "FWD", "AVL", mins=0, starts=0, pts=0, recent=[(0, 0)] * 6,
-         status="u", news="Has joined Al Hilal permanently", chance=0,
-         proj=150.0, ep=0.0, start_pct=0.9),
-    make("G.Jesus", "FWD", "ARS", mins=0, starts=0, pts=0, recent=[(0, 0)] * 6,
-         status="u", news="Has joined FC Barcelona permanently", chance=0,
-         proj=60.0),
-    make("Wright", "FWD", "COV", mins=0, starts=0, pts=0, recent=[(0, 0)] * 6,
-         status="i", news="Lack of match fitness - Unknown return date",
-         chance=0, proj=40.0),
-    make("Thomas-Asante", "FWD", "COV", mins=631, starts=6, pts=41,
-         recent=[(90, 1), (70, 1), (90, 1), (25, 0), (90, 1), (80, 1)], form=4.8),
-    make("Gonzalo", "FWD", "RMA", mins=900, starts=11, pts=30, recent=NAILED),
-    make("Nketiah", "FWD", "CRY", mins=300, starts=3, pts=14,
-         recent=[(0, 0), (20, 0), (90, 1), (15, 0), (0, 0), (30, 0)]),
-    # A regular back from injury: three blank weeks then fit. Must not be
-    # mistaken for a benched player.
-    make("Returner", "MID", "AVL", mins=800, starts=9, pts=55,
-         recent=[(90, 1), (90, 1), (90, 1), (0, 0), (0, 0), (0, 0)]),
+    make("Watkins", "FWD", "AVL", pts=0, recent=[B] * 8, status="u",
+         news="Has joined Al Hilal permanently", chance=0, proj=150.0,
+         start_pct=0.9),
+    make("Thomas-Asante", "FWD", "COV", pts=48, recent=[S, X(70), S, s(25), S, S, S, S],
+         season_extra=(360, 4), form=4.8),
+    make("Nketiah", "FWD", "CRY", pts=14, recent=[B, s(20), S, s(15), B, s(30), B, s(20)]),
+    make("O'Nien", "DEF", "SUN", pts=58, recent=ALL8, season_extra=FULL),
+    make("Anthony", "MID", "BRE", pts=56, recent=[S, S, S, s(30), S, S, S, S],
+         season_extra=FULL),
 ]
-players = squad + free
+
+# Everyone else in the league, owned by other managers, so "core" means
+# top of the league and not top of this little list.
+others = []
+for pos, n, top in (("GKP", 18, 80), ("DEF", 60, 110), ("MID", 60, 120), ("FWD", 28, 110)):
+    for k in range(n):
+        others.append(make(f"{pos}{k}", pos, f"T{k % 20}",
+                           pts=int(top * (1 - k / n) ** 1.6),
+                           recent=ALL8, season_extra=FULL))
+
+# A keeper for every club above who plays every week, so each club is seen
+# to have played (a blank week for his club isn't a week he was left out).
+clubs = sorted({p.team_short for p in squad + villa + free})
+others += [make(f"{c}-gk", "GKP", c, pts=20, recent=ALL8, season_extra=FULL)
+           for c in clubs]
+
+# Deputy: started three while the regular was injured; regular is back.
+deputy_case = [
+    make("Regular", "DEF", "WOL", pts=70, recent=[S, S, X(30), B, B, B, S, S],
+         season_extra=FULL),
+    make("Deputy", "DEF", "WOL", pts=30, recent=[B, B, s(60), S, S, S, B, B],
+         season_extra=(90, 1)),
+]
+
+others += [make("WOL-gk", "GKP", "WOL", pts=20, recent=ALL8, season_extra=FULL)]
+players = squad + villa + free + others + deputy_case
 SNAP = snapshot(players)
 enrich(players, SNAP)
 mine = {p.draft_id for p in squad}
-owned = set(mine)
+owned = {p.draft_id for p in players if p not in free}
 by = {p.name: p for p in players}
 tg = waiver_targets(players, owned, mine)
 tmap = {t["p"].name: t for t in tg}
@@ -136,40 +197,78 @@ def check(cond, msg):
     fails += 0 if cond else 1
 
 
+def show(n):
+    p = by[n]
+    kinds = " ".join(m.kind[:3] for m in p.matches)
+    return f"{n}: role {p.role_rate:.2f} [{kinds}] {p.role_note!r}"
+
+
 print("players who left the league")
-check(by["Watkins"].left and by["G.Jesus"].left, "Watkins and Jesus flagged as LEFT")
-check("Watkins" not in tmap and "G.Jesus" not in tmap,
-      "neither appears as a claim")
-check(by["Watkins"].proj_week == 0 and sum(by["Watkins"].weeks) == 0,
-      "Watkins projects zero")
-check(by["Wright"].proj_week == 0,
-      f"injured zero-minute player gets no fallback next week ({by['Wright'].proj_week:.2f})")
+check(by["Watkins"].left, "Watkins flagged as LEFT")
+check("Watkins" not in tmap, "Watkins never appears as a claim")
 
-print("recent role")
-w, dl, ta = by["Wissa"], by["Delap"], by["Thomas-Asante"]
-check(w.role_rate < 0.45,
-      f"Wissa's role reflects the bench (season {w.start_rate:.2f} -> {w.role_rate:.2f})")
-check(dl.role_rate > 0.8, f"Delap still a starter ({dl.role_rate:.2f})")
-r = by["Returner"]
-check(r.role_rate > 0.55,
-      f"regular back from injury not treated as benched ({r.role_rate:.2f})")
+print("why he missed games")
+tk, se, wi = by["Tarkowski"], by["Semenyo"], by["Wissa"]
+print("   ", show("Tarkowski"))
+print("   ", show("Semenyo"))
+print("   ", show("Wissa"))
+check([m.kind for m in tk.matches][-3:] == ["ban"] * 3, "Tarkowski's three blanks read as a ban")
+check(tk.role_rate > 0.9, f"Tarkowski still a nailed starter ({tk.role_rate:.2f})")
+check("red card GW12" in tk.role_note, "and the board says why")
+check(se.role_rate > 0.85, f"Semenyo's injury doesn't cost him his role ({se.role_rate:.2f})")
+check("injured" in se.role_note, "Semenyo's absence read as injury")
+check(wi.role_rate < 0.35, f"Wissa's benching does count ({wi.role_rate:.2f})")
+check("benched" in wi.role_note and "poor form" in wi.role_note,
+      "Wissa: benched after poor form")
+dp = by["Deputy"]
+print("   ", show("Deputy"))
+check(dp.role_rate < 0.4, f"deputy's starts while the regular was out count for little ({dp.role_rate:.2f})")
 
-print("the Thomas-Asante claim")
+print("injury flags remembered between runs")
+import role as role_mod
+fl = make("Flagged", "MID", "BHA", pts=50, recent=[S, S, S, S, S, S, B, B],
+          season_extra=FULL)
+fl.play_next, fl.p90 = 1.0, 4.0
+rec = snapshot([fl])["recent"]
+played = {g: {"BHA"} for g in WINDOW}
+no_log = role_mod.history(fl, rec, played, {}, None)
+with_log = role_mod.history(fl, rec, played,
+                            {"14": {str(fl.draft_id): ["i", 0]},
+                             "15": {str(fl.draft_id): ["d", 25]}}, None)
+check([m.kind for m in no_log][-2:] == ["unknown"] * 2,
+      "without the log: two blanks for a regular are 'unclear', half-weight")
+check([m.kind for m in with_log][-2:] == ["injury"] * 2,
+      "with the log: read as injury, out of the sample")
+
+print("core players are never waiver fodder")
+check(tk.core, f"Tarkowski is core (top {season.CORE_N['DEF']} DEF when fit)")
+o, a = tmap["O'Nien"], tmap["Anthony"]
+check(o["drop"] is not tk, f"O'Nien does not drop Tarkowski (drops {o['drop'].name if o['drop'] else '-'}: {o['drop_why']})")
+check(a["drop"] is not se, f"Anthony does not drop Semenyo (drops {a['drop'].name if a['drop'] else '-'}: {a['drop_why']})")
+order = [p.name for p in drop_candidates(players, mine, owned)]
+check(order.index("Tarkowski") > order.index("Kayode"), "Kayode goes before Tarkowski")
+mids = [n for n in order if by[n].pos == "MID"]
+check(mids[0] != "Semenyo", f"Semenyo is not the first MID to drop ({mids})")
+
+print("next man up")
+go = by["Gomes"]
+print(f"    Gomes role {go.role_rate:.2f} -> weeks {[round(r, 2) for r in go.role_weeks]} {go.opp_note!r}")
+print(f"    Barkley role {by['Barkley'].role_rate:.2f} -> {[round(r, 2) for r in by['Barkley'].role_weeks]}")
+check(go.role_weeks[0] > go.role_rate + 0.2, "Gomes gets Goretzka's starts")
+check("Goretzka" in go.opp_note, "and the board says why")
+check(by["Barkley"].role_weeks[0] - by["Barkley"].role_rate <
+      go.role_weeks[0] - go.role_rate, "more of them than Barkley does")
+gr = by["Goretzka"]
+check(gr.role_rate > 0.6, f"Goretzka measured from his debut, not GW1 ({gr.role_rate:.2f})")
+
+print("the Thomas-Asante claim still holds")
 t = tmap["Thomas-Asante"]
-check(t["drop"] is w,
-      f"drops Wissa, not Delap (got {t['drop'].name if t['drop'] else None}: "
-      f"{t['drop_why']})")
-check(t["gain"] > 0, f"still a positive claim (+{t['gain']:.2f}/wk)")
-fw = [p.name for p in drop_candidates(players, mine, owned) if p.pos == "FWD"]
-check(fw[0] == "Wissa", f"Wissa is first FWD to drop {fw}")
-check(dl.proj_fit > w.proj_fit,
-      f"Delap fit {dl.proj_fit:.2f}/wk > Wissa {w.proj_fit:.2f}/wk")
+check(t["drop"] is wi, f"drops Wissa ({t['drop_why']})")
 
 print("claim order")
-top = [x["p"].name for x in tg[:5]]
-print("   ", ", ".join(f"{x['p'].name} {x['gain']:+.2f} (drop {x['drop'].name if x['drop'] else '-'})"
-                       for x in tg[:5]))
-check(top[0] != "Watkins", "Watkins is not #1")
+print("   ", "\n     ".join(
+    f"{x['p'].name:<14} {x['gain']:+.2f}/wk  drop {x['drop'].name if x['drop'] else '-':<10} {x['drop_why']}"
+    for x in tg[:6]))
 
 print()
 print("all good" if not fails else f"{fails} failed")

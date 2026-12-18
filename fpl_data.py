@@ -39,9 +39,22 @@ CLASSIC_SUMMARY = "https://fantasy.premierleague.com/api/element-summary/{}/"
 FIXTURES = "https://fantasy.premierleague.com/api/fixtures/?future=1"
 DRAFT_LIVE = "https://draft.premierleague.com/api/event/{}/live"
 
-# How many finished gameweeks of per-match minutes/starts to keep. Enough to
-# see a player lose (or win) his place, small enough to fetch every run.
-RECENT_GWS = 6
+# How many finished gameweeks of per-match data to keep. The role window is
+# the last six; the two before it are there so a red card just before the
+# window still explains the games he then missed.
+RECENT_GWS = 8
+
+# Layout of one player's row in snap["recent"]. Bump RECENT_V when it
+# changes so an old cached snapshot is refetched rather than misread.
+RECENT_FIELDS = ("minutes", "starts", "total_points", "red_cards",
+                 "yellow_cards", "expected_goals", "expected_assists")
+RECENT_V = 2
+
+# FPL's availability flags as they stood before each gameweek, carried from
+# one run to the next. FPL only ever shows the current note, so this is the
+# one way to know afterwards that a player missed GW14 because he was
+# injured rather than because he was dropped.
+STATUS_LOG = "status_log.json"
 
 # The FPL servers reject requests with a default urllib user agent.
 HEADERS = {
@@ -91,7 +104,7 @@ def fetch_all(deep: bool = False, use_cache: bool = True,
             # reads role changes from.
             in_season = bool((snap.get("game") or {}).get("current_event"))
             if ((not deep or snap.get("past")) and snap.get("fixtures")
-                    and (not in_season or "recent" in snap)):
+                    and (not in_season or snap.get("recent_v") == RECENT_V)):
                 snap["_cache_age_hours"] = round(age_h, 2)
                 return snap
 
@@ -110,6 +123,7 @@ def fetch_all(deep: bool = False, use_cache: bool = True,
         past = _fetch_history(classic)
 
     recent = fetch_recent(int(game.get("current_event") or 0))
+    status_log = update_status_log(load_status_log(), draft, game)
 
     snap = {
         "fetched_at": time.time(),
@@ -119,6 +133,8 @@ def fetch_all(deep: bool = False, use_cache: bool = True,
         "past": past,
         "fixtures": fixtures,
         "recent": recent,
+        "recent_v": RECENT_V,
+        "status_log": status_log,
     }
     with open(snap_file, "w", encoding="utf-8") as fh:
         json.dump(snap, fh)
@@ -129,7 +145,9 @@ def fetch_all(deep: bool = False, use_cache: bool = True,
 def fetch_recent(gw: int, n: int = RECENT_GWS) -> dict:
     """Minutes, starts and points per player for the last `n` finished GWs.
 
-    Returns {"<gw>": {"<draft id>": [minutes, starts, points]}}. Season totals
+    Returns {"<gw>": {"<draft id>": [minutes, starts, points, reds, yellows,
+    xG, xA]}} (see RECENT_FIELDS); players who didn't play are left out to
+    keep the snapshot small. Season totals
     can't tell a striker who started the first eight and has been benched for
     five from one who has started every week lately; this can. Best effort:
     any gameweek that fails to load is simply missing.
@@ -150,9 +168,9 @@ def fetch_recent(gw: int, n: int = RECENT_GWS) -> dict:
         row = {}
         for pid, e in els.items():
             st = (e or {}).get("stats") or {}
-            row[str(pid)] = [int(st.get("minutes") or 0),
-                             int(st.get("starts") or 0),
-                             int(st.get("total_points") or 0)]
+            if not st.get("minutes") and not st.get("total_points"):
+                continue                   # didn't play: absence is the default
+            row[str(pid)] = [round(float(st.get(k) or 0), 2) for k in RECENT_FIELDS]
         return g, row
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -160,6 +178,70 @@ def fetch_recent(gw: int, n: int = RECENT_GWS) -> dict:
             if row:
                 out[str(g)] = row
     return out
+
+
+def _pages_url(name: str) -> str | None:
+    """The file's URL on this repo's GitHub Pages site, when running in
+    GitHub Actions (or anywhere GITHUB_REPOSITORY is set)."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if "/" not in repo:
+        return None
+    owner, name_ = repo.split("/", 1)
+    return f"https://{owner.lower()}.github.io/{name_}/{name}"
+
+
+def load_status_log() -> dict:
+    """Merge the status log kept in the local cache with the one the last
+    published board carries. Either may be missing; the result may be {}."""
+    log: dict[str, Any] = {}
+    sources = []
+    url = _pages_url(STATUS_LOG)
+    if url:
+        try:
+            sources.append(_get_json(url, timeout=15, retries=1))
+        except Exception:
+            pass
+    try:
+        with open(_cache_path(STATUS_LOG), "r", encoding="utf-8") as fh:
+            sources.append(json.load(fh))
+    except Exception:
+        pass
+    for src in sources:
+        if isinstance(src, dict):
+            for gw, row in src.items():
+                if str(gw).isdigit() and isinstance(row, dict):
+                    log.setdefault(str(gw), {}).update(row)
+    return log
+
+
+def update_status_log(log: dict, draft: dict, game: dict, keep: int = 12) -> dict:
+    """Record who is flagged going into the next gameweek.
+
+    Each run overwrites the entry for the upcoming gameweek, so once its
+    deadline passes the entry holds the last word before kick-off. Only
+    flagged players are stored: {"<gw>": {"<id>": [status, chance]}}.
+    """
+    cur = int(game.get("current_event") or 0)
+    nxt = int(game.get("next_event") or 0) or \
+        (cur + 1 if game.get("current_event_finished", True) else cur)
+    if nxt <= 0:
+        return log
+    flagged = {}
+    for e in draft.get("elements", []):
+        st = (e.get("status") or "a").lower()
+        ch = e.get("chance_of_playing_next_round")
+        if st != "a" or (ch is not None and ch < 100):
+            flagged[str(e["id"])] = [st, ch]
+    log = dict(log)
+    log[str(nxt)] = flagged
+    for gw in sorted((g for g in log if g.isdigit()), key=int)[:-keep]:
+        del log[gw]
+    try:
+        with open(_cache_path(STATUS_LOG), "w", encoding="utf-8") as fh:
+            json.dump(log, fh)
+    except Exception:
+        pass
+    return log
 
 
 def _fetch_history(classic: dict) -> dict:

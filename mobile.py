@@ -70,6 +70,12 @@ def icon_png() -> bytes:
 
 # ------------------------------------------------------------- payload ---
 
+# One letter per gameweek for the match strip on the detail sheet.
+_MATCH_CODE = {"start": "S", "sub": "s", "return": "s", "unused": "-",
+               "unknown": "?", "ban": "B", "injury": "I", "absent": "A",
+               "blank": "."}
+
+
 def _row(p: Player) -> dict:
     """The fields the phone needs for one player, and nothing else."""
     # Preseason flags like "no PL history" explain a projection that no longer
@@ -89,6 +95,16 @@ def _row(p: Player) -> dict:
         "rs": int(getattr(p, "recent_starts", 0)),
         "rn": int(getattr(p, "recent_n", 0)),
         "lf": bool(getattr(p, "left", False)),
+        # Why: what the last few weeks meant (bans and injuries read out of
+        # the match data), who he is covering for, and whether he is one of
+        # the league's best at his position when fit.
+        "rnote": getattr(p, "role_note", "") or "",
+        "onote": getattr(p, "opp_note", "") or "",
+        "core": bool(getattr(p, "core", False)),
+        "pl": round(getattr(p, "proj_long", 0.0), 2),
+        "rw": round((getattr(p, "role_weeks", None) or [p.role_rate if hasattr(p, "role_rate") else 0])[0], 2),
+        "mx": [[m.gw, _MATCH_CODE.get(m.kind, "?"), int(m.m)]
+               for m in getattr(p, "matches", [])],
         "fm": round(p.form, 1), "tp": int(p.season_points),
         "mn": int(p.season_minutes), "st": int(p.season_starts),
         "fdr": p.fdr[:5], "nx": p.next_fix[:5], "f": flags,
@@ -483,6 +499,16 @@ PAGE = r"""<!DOCTYPE html>
   .tag{font-size:10px;padding:1px 6px;border-radius:4px;margin-left:6px;
     background:var(--sunk);color:var(--ink-2);vertical-align:1px;font-weight:600}
   .tag.r{background:color-mix(in srgb,var(--crit) 18%,transparent);color:var(--crit)}
+  .tag.c{background:color-mix(in srgb,var(--good,#1a7f37) 16%,transparent);color:var(--good,#1a7f37)}
+  .note{font-size:12px;color:var(--ink-2);margin-top:2px}
+  .note.opp{color:var(--good,#1a7f37);font-weight:600}
+  .mx{display:flex;gap:4px;flex-wrap:wrap;margin:2px 0 6px}
+  .mx i{font-style:normal;display:inline-flex;flex-direction:column;align-items:center;
+    min-width:30px;padding:3px 2px;border-radius:6px;background:var(--sunk);
+    font-size:13px;font-weight:700}
+  .mx i small{font-size:9.5px;font-weight:500;color:var(--muted)}
+  .mx i.S{background:color-mix(in srgb,var(--good,#1a7f37) 18%,transparent)}
+  .mx i.B,.mx i.I,.mx i.A{background:color-mix(in srgb,#888 22%,transparent);color:var(--ink-2)}
 
   /* table */
   table{width:100%;border-collapse:collapse;font-size:14.5px}
@@ -573,10 +599,12 @@ PAGE = r"""<!DOCTYPE html>
   <div class="search"><input id="q" placeholder="Search a free agent to pin" autocomplete="off" autocorrect="off" autocapitalize="off"></div>
   <div class="card">
     <h3>Claim order</h3>
-    <div class="hint">Gain is what your <b>best XI</b> adds per week over the
-      next <span class="hz">6</span> gameweeks if you make the swap, using the
-      drop that costs you least (every same-position player is tried, injuries,
-      bans and fixtures included). A pinned long shot at #1 costs nothing: if he
+    <div class="hint">Gain is what your <b>best XI</b> adds per week if you make
+      the swap: the next <span class="hz">6</span> gameweeks (injuries, bans,
+      fixtures, teammates' absences) plus the weeks after at each player's
+      when-fit rate. Every same-position player is tried as the drop; bans and
+      injuries don't count against a player's role, and <b>core</b> players
+      are never offered up for someone worse. A pinned long shot at #1 costs nothing: if he
       is gone the claim falls through. Tap a name for details, the star to pin.</div>
     <div id="claims"></div>
   </div>
@@ -586,8 +614,9 @@ PAGE = r"""<!DOCTYPE html>
   <div class="card">
     <h3>Your squad <span id="sqCount"></span></h3>
     <div class="hint">Faded rows are bench for next gameweek. The red row at
-      each position is the cheapest to lose over the next <span class="hz">6</span>
-      GWs; the number under each player is what losing him costs your XI per week.</div>
+      each position is the cheapest to lose; the number under each player is
+      what losing him costs your XI per week. <b>Core</b> players are among the
+      league's best at their position when fit and are never the suggested drop.</div>
     <div id="squad"></div>
   </div>
 </section>
@@ -633,8 +662,21 @@ function stCls(r){ return r>=0.85?"hi":r>=0.5?"mid":"lo"; }
    coloured by the blended rate the projection actually uses. */
 function role(p){
   const r=p.rr??p.sr;
-  const t=p.rn>=2?`${p.rs}/${p.rn} recent starts`:`${Math.round(p.sr*100)}% start`;
+  const t=p.rn>=2?`${p.rs}/${p.rn} starts when fit`:`${Math.round(p.sr*100)}% start`;
   return `<span class="st ${stCls(r)}">${t}</span>`;
+}
+/* The reasons behind the numbers: bans and injuries read out of the match
+   data, and who he is covering for. */
+function notes(p){
+  return (p.onote?`<div class="note opp">${esc(p.onote)}</div>`:"")+
+         (p.rnote?`<div class="note">${esc(p.rnote)}</div>`:"");
+}
+function coreTag(p){ return p.core?`<span class="tag c">core</span>`:""; }
+const MXT={S:"start",s:"sub","-":"unused","?":"unclear",B:"ban",I:"injured",A:"absent",".":"no game"};
+function strip(p){
+  if(!(p.mx||[]).length) return "";
+  return `<div class="mx">${p.mx.map(([g,c,m])=>`<i class="${c==="-"?"u":c==="?"?"q":c==="."?"x":c}" title="GW${g}: ${MXT[c]||c}${m?` ${m}'`:""}">${c==="."?"&middot;":c}<small>GW${g}</small></i>`).join("")}</div>
+    <div class="small">S start &middot; s sub &middot; - unused &middot; B banned &middot; I injured &middot; A missed, then straight back in &middot; ? unclear</div>`;
 }
 function fdr(p){ return (p.fdr&&p.fdr.length)?`<span class="fdr" aria-label="next fixtures">`+
   p.fdr.map(d=>`<i class="d${d}">${d}</i>`).join("")+`</span>`:""; }
@@ -717,10 +759,11 @@ function renderClaims(){
     <div class="row ${r.pinned?"pin":""}" data-id="${r.i}">
       <div class="rank">${i+1}</div>
       <div class="main">
-        <div class="nm">${esc(r.n)}${pill(r)}</div>
+        <div class="nm">${esc(r.n)}${pill(r)}${coreTag(r)}</div>
         <div class="meta">${r.pos} &middot; ${esc(r.tm)} &middot;
           ${role(r)}
           &middot; ${r.pf.toFixed(1)}/wk fit ${flags(r)}${fdr(r)}</div>
+        ${r.onote?`<div class="note opp">${esc(r.onote)}</div>`:""}
         <div class="why">${r.drop?`drop <b>${esc(r.drop)}</b>${r.drop_why?` (${esc(r.drop_why)})`:""}`:"no drop needed"}${r.gn!=null&&Math.abs(r.gn-r.gain)>0.15?` &middot; next GW ${r.gn>0?"+":""}${r.gn.toFixed(1)}`:""}</div>
       </div>
       <div class="gain"><div class="g1 ${r.gain>0?"up":"down"}">${r.gain>0?"+":""}${r.gain.toFixed(1)}</div><div class="g2">pts/wk</div></div>
@@ -736,8 +779,8 @@ function renderSquad(){
     if(!g.length){ html+=`<div class="sq"><span class="sm">none</span></div>`; continue; }
     for(const p of g){
       html+=`<div class="sq ${p.starter?"":"bench"} ${p.repl?"repl":""}" data-id="${p.i}">
-        <div><div class="sn">${esc(p.n)}${pill(p)}${p.repl?`<span class="tag r">first to drop</span>`:p.starter?"":`<span class="tag">bench</span>`}</div>
-          <div class="sm">${esc(p.tm)} &middot; ${role(p)} &middot; form ${p.fm.toFixed(1)} ${flags(p)}${fdr(p)}</div></div>
+        <div><div class="sn">${esc(p.n)}${pill(p)}${coreTag(p)}${p.repl?`<span class="tag r">first to drop</span>`:p.starter?"":`<span class="tag">bench</span>`}</div>
+          <div class="sm">${esc(p.tm)} &middot; ${role(p)} &middot; form ${p.fm.toFixed(1)} ${flags(p)}${fdr(p)}</div>${notes(p)}</div>
         <div class="sv">${p.pw.toFixed(1)}<small>${p.cost!=null?`costs ${p.cost.toFixed(1)}`:`${p.tp} pts`}</small></div>
       </div>`;
     }
@@ -777,12 +820,13 @@ function openSheet(id){
     </div>`;
   const why = isClaim ? `
     <div class="sec"><h4>Why he is here</h4>
-      <div class="box"><b class="${p.gain>0?"up":"down"}">${p.gain>0?"+":""}${p.gain.toFixed(1)} pts/wk</b> to your best XI over the next ${H} GWs if he comes in for <b>${esc(p.drop||"-")}</b>${p.drop_why?` (${esc(p.drop_why)})`:""}.
-        <div class="small">Next ${H} GWs: him ${p.p4.toFixed(1)} vs ${drop?`${esc(drop.n)} ${drop.p4.toFixed(1)}`:"-"} &middot; next GW alone ${p.gn>0?"+":""}${(p.gn||0).toFixed(1)}. ${p.rn>=2?`Started ${p.rs} of his last ${p.rn}.`:""} Every ${p.pos} you own was tried as the drop; this one costs least.</div>
+      <div class="box"><b class="${p.gain>0?"up":"down"}">${p.gain>0?"+":""}${p.gain.toFixed(1)} pts/wk</b> to your best XI if he comes in for <b>${esc(p.drop||"-")}</b>${p.drop_why?` (${esc(p.drop_why)})`:""}.
+        <div class="small">Next ${H} GWs: him ${p.p4.toFixed(1)} vs ${drop?`${esc(drop.n)} ${drop.p4.toFixed(1)}`:"-"} &middot; next GW alone ${p.gn>0?"+":""}${(p.gn||0).toFixed(1)} &middot; when fit ${(p.pl||p.pf).toFixed(1)}/wk vs ${drop?(drop.pl||drop.pf).toFixed(1):"-"}. Every ${p.pos} you own was tried as the drop (core players only if he is clearly better); this one costs least.</div>
       </div></div>` : `
     <div class="sec"><h4>On your team</h4>
       <div class="box">${p.starter?"In your best XI for next gameweek.":"On your bench for next gameweek."}${p.repl?` Cheapest ${p.pos} to lose.`:""}
-        <div class="small">Losing him costs your XI ${(p.cost||0).toFixed(1)} pts/wk over ${H} GWs &middot; next ${H} GWs: ${p.p4.toFixed(1)} pts${p.pf!=null&&Math.abs(p.pf-p.pw)>0.05?` &middot; ${p.pf.toFixed(1)}/wk when fully fit`:""}${p.rn>=2?` &middot; started ${p.rs} of last ${p.rn}`:""}</div>
+        ${p.core?`<div class="small"><b>Core:</b> one of the best ${p.pos}s in the league when fit. Never suggested as a drop unless the claim is clearly better.</div>`:""}
+        <div class="small">Losing him costs your XI ${(p.cost||0).toFixed(1)} pts/wk &middot; next ${H} GWs: ${p.p4.toFixed(1)} pts${p.pf!=null&&Math.abs(p.pf-p.pw)>0.05?` &middot; ${p.pf.toFixed(1)}/wk when fully fit`:""}${p.rn>=2?` &middot; started ${p.rs} of last ${p.rn}`:""}</div>
       </div></div>`;
   const fixes=(p.nx||[]).map(f=>`<div class="fixrow"><span>GW${f.gw} &middot; ${kick(f.t)}</span><span>${f.h?"vs":"@"} ${esc(f.opp)} <i class="d d${f.d}">${f.d}</i></span></div>`).join("");
   const hl=(p.hl||[]).map(h=>`<a class="hl" href="${esc(h.u)}" target="_blank" rel="noopener">${esc(h.t)}<span class="src">${esc(h.src)} &middot; ${ago2(h.d)}</span></a>`).join("");
@@ -794,10 +838,11 @@ function openSheet(id){
     <div class="who">${p.pos} &middot; ${esc(p.club||p.tm)}${fixLine(p)?` &middot; next: ${fixLine(p)}`:""}</div>
     <div class="kpis">
       <div class="kpi"><b>${p.pw.toFixed(1)}</b><span>proj pts / wk</span></div>
-      <div class="kpi"><b>${p.rn>=2?`${p.rs}/${p.rn}`:Math.round(p.sr*100)+"%"}</b><span>${p.rn>=2?"recent starts":"start rate"} &middot; ${Math.round(p.sr*100)}% season</span></div>
+      <div class="kpi"><b>${Math.round((p.rr??p.sr)*100)}%</b><span>starts when fit${p.rn>=2?` &middot; ${p.rs}/${p.rn} lately`:""}</span></div>
       <div class="kpi"><b>${p.tp}</b><span>season pts &middot; form ${p.fm.toFixed(1)}</span></div>
     </div>
     <div class="sec"><h4>Availability (FPL official)</h4>${availBox}</div>
+    ${(p.mx||[]).length||p.rnote||p.onote?`<div class="sec"><h4>Role, last ${(p.mx||[]).length} gameweeks</h4><div class="box">${strip(p)}${notes(p)}${p.rw!=null&&p.rw>(p.rr??0)+0.05?`<div class="small">Next GW start chance ${Math.round(p.rw*100)}% (usually ${Math.round((p.rr??0)*100)}%).</div>`:""}</div></div>`:""}
     ${why}
     <div class="sec"><h4>Next fixtures</h4><div class="box">${fixes||"No fixtures listed."}</div></div>
     <div class="sec"><h4>Latest news</h4><div class="box">${hl||`<span class="small">No headline naming him in the last 10 days.</span>`}</div>
@@ -889,7 +934,8 @@ def manifest(start_url: str = "/m") -> str:
 MANIFEST = manifest("/m")
 
 
-def write_site(payload: dict, out_dir: str, repo: str = "") -> list[str]:
+def write_site(payload: dict, out_dir: str, repo: str = "",
+               status_log: dict | None = None) -> list[str]:
     """Write the phone board as a static site: index.html + data.json + icon.
 
     This is what the GitHub Actions workflow publishes to GitHub Pages, so the
@@ -912,6 +958,10 @@ def write_site(payload: dict, out_dir: str, repo: str = "") -> list[str]:
         # Tells Pages not to run Jekyll, which would otherwise ignore some files.
         ".nojekyll": b"",
     }
+    if status_log:
+        # Read back by the next run (fpl_data.load_status_log), so a player's
+        # injury flag before a gameweek is still known after FPL clears it.
+        files["status_log.json"] = json.dumps(status_log).encode("utf-8")
     written = []
     for name, body in files.items():
         path = os.path.join(out_dir, name)

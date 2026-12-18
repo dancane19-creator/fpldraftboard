@@ -615,7 +615,8 @@ def main() -> None:
                                                mine_now, details, error,
                                                news=news_ctx)
             out = os.path.abspath(args.out)
-            written = mobile_mod.write_site(payload, out, repo=args.repo)
+            written = mobile_mod.write_site(payload, out, repo=args.repo,
+                                            status_log=SNAP.get("status_log"))
             who = next((e for e in entries
                         if chosen in (e["entry_id"], e["id"])), None)
             print(f"  {who['team'] if who else chosen}: GW{gw} played, "

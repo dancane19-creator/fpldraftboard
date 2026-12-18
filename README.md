@@ -24,21 +24,32 @@ to submit them. Three ways to look at it:
 
 ### How a claim is scored
 
-- **Gain** = decay-weighted points your best XI adds per week over the next 6
-  GWs. A claim that would only sit on your bench scores near zero.
-- **Drop** is chosen per claim, not per position. A starter serving a short
-  ban keeps the value of the games after it, so he is kept over a bench
-  player. Near-ties (two bench players both costing almost nothing) go to
-  keeping whoever is better when fit.
-- **Role** blends season start rate with the last 6 gameweeks ("started 1 of
-  last 6"). Sub appearances count fully as lost-his-place; an explained run of
-  absences (currently injured or banned) is ignored.
-- **Players who left the league** (FPL status "u", "Has joined ...") never
-  appear as claims, and are first to drop if you own one.
-- Fixture difficulty scales each week modestly; doubles add, blanks zero.
+- **Gain** = points your best XI adds per week: the next 6 GWs week by week
+  (injuries, bans, fixtures, doubles and blanks), plus the 10 weeks after at
+  each player's when-fit rate. A drop is permanent, so that tail matters.
+- **Drop** is chosen per claim: every same-position player you own is tried,
+  and the one that costs least goes. Near-ties keep the better player.
+- **Why he missed games** (`role.py`). Every recent week is classified from
+  the match data: a red card means the next blank weeks are a ban; going off
+  early then missing games means injured; a regular who missed games and then
+  walked straight back into the XI was absent, not dropped. FPL's injury flag
+  before each gameweek is also saved to `status_log.json` on the site and
+  read back next run, so a cleared injury note isn't forgotten. Bans and
+  injuries are taken out of the start-rate sample, so Tarkowski's red card or
+  Semenyo's knock doesn't read as losing his place. Benched while fit does
+  count, and the board says if it came with poor form.
+- **Deputies**: starts a player only got because the regular was out count for
+  little once the regular is fit again.
+- **Next man up**: when a regular is out or doubtful, his expected starts go to
+  the teammates at his position who are most likely to replace him (judged by
+  who got the minutes most recently). That's how Gomes's chance of starting
+  rises with Goretzka injured.
+- **Core**: the top 6 GK / 20 DEF / 20 MID / 10 FWD in the league by when-fit
+  value are never offered as a drop unless the claim is better by 10%+.
+- **Players who left the league** never appear as claims.
 
-`py waiver_test.py` replays the GW13 board (Watkins, Delap's ban, Wissa
-benched) as a regression test.
+`py waiver_test.py` replays the real cases (Watkins, Delap, Wissa,
+Tarkowski, Semenyo, Gomes and Goretzka) as a regression test.
 
 ### The hosted one (set up once, then forget it)
 
@@ -486,6 +497,7 @@ python3 draft.py --snapshot mock_snapshot.json --teams 8 live
 | `serve.py` | local server + API proxy for live mode |
 | `season.py` | in-season projections and gain-over-your-starter scoring |
 | `waivers.py` | the desktop waiver page |
+| `role.py` | why a player missed games, deputies, next man up |
 | `waiver_test.py` | regression test for the waiver model |
 | `mobile.py` | the phone waiver page, Wi-Fi and GitHub-hosted |
 | `news.py` | headlines from open RSS feeds for the player sheet |

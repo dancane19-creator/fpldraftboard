@@ -232,7 +232,8 @@ function tier(p){
   if(r>=0.5)  return {label:"Rotation risk",cls:"mid"};
   return {label:"Bench / fringe",cls:"lo"};
 }
-function tierBadge(p){ const t=tier(p); return `<span class="tier ${t.cls}">${t.label}</span>`; }
+function tierBadge(p){ const t=tier(p); return `<span class="tier ${t.cls}">${t.label}</span>`+(p.core?`<span class="tier hi">Core</span>`:""); }
+function whyNotes(p){ return (p.onote?`<div class="sm" style="color:#1a7f37;font-weight:600">${p.onote}</div>`:"")+(p.rnote?`<div class="sm">${p.rnote}</div>`:""); }
 function fdrHtml(p){
   if(!p.fdr||!p.fdr.length) return "";
   return `<span class="fdr" title="next fixtures, 1 easy to 5 hard">`+
@@ -287,9 +288,10 @@ function render(){
           <button class="pinbtn" data-pin="${p.i}">${r.pinned?"unpin":"pin"}</button>
         </div>
         <div class="sub2">${p.pos} &middot; ${p.tm} &middot;
-          <span class="st ${stCls(p.rr??p.sr)}">${p.rn>=2?`started ${p.rs} of last ${p.rn}`:Math.round(p.sr*100)+"% start rate"}</span>
+          <span class="st ${stCls(p.rr??p.sr)}">${p.rn>=2?`${p.rs}/${p.rn} starts when fit`:Math.round(p.sr*100)+"% start rate"}</span>
           &middot; ${p.pw.toFixed(1)} pts/wk &middot; form ${p.fm.toFixed(1)}
           ${flags(p)}${fdrHtml(p)}</div>
+        ${p.onote?`<div class="sm" style="color:#1a7f37;font-weight:600">${p.onote}</div>`:""}
         <div class="drop">drop <b>${drop?drop.n:"-"}</b>${p.dw?` (${p.dw})`:""}
           &middot; next GW ${p.gn>0?"+":""}${(p.gn||0).toFixed(1)}</div>
         ${top1}
@@ -312,8 +314,8 @@ function render(){
       html += `<div class="sq ${w&&p.i===w.i?"weak":""}">
         <div><div class="sn">${p.n}${tierBadge(p)}</div>
           <div class="sm">${p.tm} &middot;
-            <span class="st ${stCls(p.sr)}">${Math.round(p.sr*100)}% start</span>
-            ${flags(p)}${fdrHtml(p)}</div></div>
+            <span class="st ${stCls(p.rr??p.sr)}">${p.rn>=2?`${p.rs}/${p.rn} starts when fit`:Math.round(p.sr*100)+"% start"}</span>
+            ${flags(p)}${fdrHtml(p)}</div>${whyNotes(p)}</div>
         <div class="sv">${p.pw.toFixed(1)}</div>
         <div class="sm">${p.tp} pts</div>
       </div>`;
@@ -409,6 +411,8 @@ def build(players: list[Player], my_ids: set[int], owned: set[int],
             "c": order.get(p.draft_id),
             "rr": round(p.role_rate, 2), "rs": p.recent_starts, "rn": p.recent_n,
             "lf": p.left,
+            "rnote": getattr(p, "role_note", ""), "onote": getattr(p, "opp_note", ""),
+            "core": bool(getattr(p, "core", False)),
             "i": p.draft_id, "n": p.name, "pos": p.pos, "tm": p.team_short,
             "pw": round(p.proj_week, 2), "sr": round(p.start_rate, 2),
             "p4": round(getattr(p, "proj_horizon", p.proj_week * 4), 2),
