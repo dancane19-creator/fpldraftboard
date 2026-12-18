@@ -164,7 +164,13 @@ def history(p, rec: dict, played: dict, log: dict, season_yel: float | None) -> 
                         ban_left, ban_why = max(ban_left, n), f"{thr} yellows by GW{g}"
         out.append(mt)
     _before_debut(p, out)
-    _explain_streaks(p, out)
+    # How often he started before the window opened, from season totals: the
+    # only evidence of whether he was a regular when a run of blank weeks
+    # starts right at the beginning of the window (Semenyo, hurt in GW7).
+    pre_gws = (gws[0] - 1) if gws else 0
+    pre_starts = getattr(p, "season_starts", 0) - sum(1 for m in out if m.st > 0)
+    pre_rate = min(1.0, pre_starts / pre_gws) if pre_gws > 0 and pre_starts >= 0 else None
+    _explain_streaks(p, out, pre_rate)
     return out
 
 
@@ -182,8 +188,16 @@ def _before_debut(p, ms: list[Match]) -> None:
             m.kind, m.why = "blank", "before his first game this season"
 
 
-def _explain_streaks(p, ms: list[Match]) -> None:
-    """Second pass over runs of blank weeks the first pass couldn't explain."""
+def _explain_streaks(p, ms: list[Match], pre_rate: float | None = None) -> None:
+    """Second pass over runs of blank weeks the first pass couldn't explain.
+
+    A regular (judged on the games before the streak, or on his record before
+    the window when the streak opens it) whose run of blank weeks ends with
+    him back in the starting XI, either straight away or after a sub
+    appearance or two, was absent rather than dropped. So was a regular who
+    played no minutes at all for three weeks or more and has since come back:
+    dropped players nearly always still get minutes off the bench.
+    """
     live = [m for m in ms if m.kind != "blank"]
     i = 0
     while i < len(live):
@@ -199,13 +213,20 @@ def _explain_streaks(p, ms: list[Match]) -> None:
         nxt = live[j] if j < len(live) else None
         apps = [m for m in before if m.kind in ("start", "sub", "return")]
         starts = [m for m in before if m.kind == "start"]
-        regular = (len(starts) >= max(1, 0.6 * len(apps))) if apps \
-            else p.start_rate >= 0.6
+        if apps:
+            regular = len(starts) >= max(1, 0.6 * len(apps))
+        elif pre_rate is not None:
+            regular = pre_rate >= 0.6
+        else:
+            regular = p.start_rate >= 0.6
+        after = [m for m in live[j:j + 3] if m.kind in ("start", "sub")]
+        back_starting = any(m.kind == "start" for m in after[:3])
         kind, why = "unused", ""
         if prev and prev.kind == "start" and prev.m < EARLY_EXIT and not prev.red:
             kind, why = "injury", f"went off after {int(prev.m)}' in GW{prev.gw}"
-        elif nxt is not None and regular and nxt.kind == "start":
-            kind, why = "absent", "straight back in the side after"
+        elif nxt is not None and regular and (back_starting or len(streak) >= 3):
+            kind, why = "absent", ("back starting since" if back_starting
+                                   else "no minutes at all, then back")
         elif nxt is None and _absent_now(p):
             kind = "ban" if (p.status or "").lower() == "s" else "injury"
             why = "flagged now"
@@ -344,6 +365,11 @@ def _form_poor(p, live: list[Match]) -> bool:
 
 def _note(p, live: list[Match]) -> str:
     bits = []
+    adj = getattr(p, "xg_adj", 0.0)
+    if adj >= 0.35:
+        bits.append(f"underlying numbers better than his points (+{adj:.1f}/90 from xG/xA)")
+    elif adj <= -0.35:
+        bits.append(f"points running ahead of his xG/xA ({adj:.1f}/90)")
     bans = [m for m in live if m.kind == "ban"]
     if bans:
         bits.append(f"{bans[0].why or 'suspended'}, banned {len(bans)}")
@@ -353,7 +379,8 @@ def _note(p, live: list[Match]) -> str:
                     (f" ({inj[0].why})" if inj[0].why.startswith("went off") else ""))
     ab = [m for m in live if m.kind == "absent"]
     if ab:
-        bits.append(f"missed {len(ab)}, then straight back in")
+        n_ab = sum(1 for m in getattr(p, "matches", live) if m.kind == "absent")
+        bits.append(f"missed {n_ab} (likely injured), {ab[-1].why}")
     unk = [m for m in live if m.kind == "unknown"]
     if unk:
         bits.append(f"missed {len(unk)}, reason unclear")

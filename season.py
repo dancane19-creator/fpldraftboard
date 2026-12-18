@@ -71,6 +71,17 @@ TAIL_WEIGHT = sum(0.90 ** k for k in range(6, 6 + TAIL_WEEKS))
 # these is never suggested as a drop unless the man coming in is better by
 # CORE_MARGIN over the long run; a ban or an injury doesn't change that.
 CORE_N = {"GKP": 6, "DEF": 20, "MID": 20, "FWD": 10}
+
+# Underlying threat. Goals and assists are noisy; xG and xA say what a
+# player's chances were worth. Half the gap between the attacking points his
+# xG/xA would have earned and the ones he actually got is added back (or
+# taken off), capped, and shrunk on small samples. This is what separates a
+# winger getting into the box every week and not finishing from one whose
+# returns came from two lucky deflections, and it's the closest the model
+# gets to "ceiling".
+GOAL_PTS = {"GKP": 6, "DEF": 6, "MID": 5, "FWD": 4}
+XG_WEIGHT = 0.5
+XG_CAP = 1.2
 CORE_MARGIN = 1.10
 
 # Fixture difficulty as a multiplier on a week's projection. Modest on
@@ -216,6 +227,7 @@ def enrich(players: list[Player], snap: dict) -> None:
 
     gw = current_event(snap)
     draft_by_id = {e["id"]: e for e in (snap.get("draft") or {}).get("elements", [])}
+    classic_by_code = {e.get("code"): e for e in (snap.get("classic") or {}).get("elements", [])}
     events = upcoming_events(snap)
 
     for p in players:
@@ -242,6 +254,22 @@ def enrich(players: list[Player], snap: dict) -> None:
         w = min(1.0, nineties / SHRINK_MATCHES)
         base = BASELINE_P90.get(p.pos, 3.0)
         p.p90 = w * raw_p90 + (1.0 - w) * base if nineties > 0 else 0.0
+
+        # Underlying threat: xG/xA from the draft feed, else the classic one.
+        c = classic_by_code.get(p.code, {})
+        def stat(k):
+            v = e.get(k)
+            return _f(v if v is not None else c.get(k))
+        p.xgi90 = p.xg_adj = 0.0
+        if nineties >= 3 and p.pos != "GKP":
+            gp = GOAL_PTS.get(p.pos, 5)
+            actual = stat("goals_scored") * gp + stat("assists") * 3
+            expect = stat("expected_goals") * gp + stat("expected_assists") * 3
+            p.xgi90 = (stat("expected_goals") + stat("expected_assists")) / nineties
+            if expect > 0 or actual > 0:
+                gap90 = (expect - actual) / nineties
+                p.xg_adj = max(-XG_CAP, min(XG_CAP, XG_WEIGHT * gap90)) * w
+                p.p90 = max(0.0, p.p90 + p.xg_adj)
 
         # Defensive actions per 90, and a crude estimate of how often that
         # clears the 2-point threshold. The feed gives a season total of raw

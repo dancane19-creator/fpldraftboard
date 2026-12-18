@@ -62,7 +62,7 @@ R = (60, 1, 1)
 
 def make(name, pos, team, *, pts, recent, status="a", news="", chance=None,
          proj=0.0, ep=0.0, diffs=None, start_pct=0.0, form=0.0, yel=0,
-         rpts=None, season_extra=(0, 0)):
+         rpts=None, season_extra=(0, 0), xg=None):
     """recent: one tuple per gameweek in WINDOW, oldest first.
     season_extra: (minutes, starts) played before the window."""
     _next_id[0] += 1
@@ -81,6 +81,9 @@ def make(name, pos, team, *, pts, recent, status="a", news="", chance=None,
     starts = season_extra[1] + sum(r[1] for r in recent)
     p._raw = dict(id=pid, minutes=mins, starts=starts, total_points=pts,
                   form=form, yellow_cards=yel)
+    if xg:                                   # (xG, xA, goals, assists)
+        p._raw.update(expected_goals=xg[0], expected_assists=xg[1],
+                      goals_scored=xg[2], assists=xg[3])
     apps = [r for r in recent if r[0] > 0]
     per = (rpts if rpts is not None else pts * 0.5) / max(1, len(apps))
     p._recent = [(m, st, (per if m else 0), red) for m, st, red in recent]
@@ -117,9 +120,11 @@ squad = [
          season_extra=(450, 5), status="d", news="Unspecified injury",
          chance=75),
     make("Ndiaye", "MID", "MCI", pts=52, recent=ALL8, season_extra=FULL),
-    # Went off after 25' in GW11, missed two, eased back via the bench.
-    make("Semenyo", "MID", "MCI", pts=55, recent=[S, S, S, X(25), B, B, s(30), S],
-         season_extra=FULL),
+    # The real GW15 pattern: hurt in GW7, before the window opened, so the
+    # early exit is never seen. Five weeks with no minutes, back via the
+    # bench in GW13, starting since. Six starts in GW1-7 before that.
+    make("Semenyo", "MID", "MCI", pts=42, recent=[B, B, B, B, B, s(28), X(65), X(45)],
+         season_extra=(553, 6), xg=(5.0, 2.5, 3, 2)),
     # Villa: rotation player who came on after 7' when Goretzka went off.
     make("Gomes", "MID", "AVL", pts=40, recent=[s(24), s(12), B, S, S, X(59), s(83), B],
          season_extra=(330, 4)),
@@ -215,8 +220,10 @@ print("   ", show("Wissa"))
 check([m.kind for m in tk.matches][-3:] == ["ban"] * 3, "Tarkowski's three blanks read as a ban")
 check(tk.role_rate > 0.9, f"Tarkowski still a nailed starter ({tk.role_rate:.2f})")
 check("red card GW12" in tk.role_note, "and the board says why")
-check(se.role_rate > 0.85, f"Semenyo's injury doesn't cost him his role ({se.role_rate:.2f})")
-check("injured" in se.role_note, "Semenyo's absence read as injury")
+check(se.role_rate > 0.75, f"Semenyo's five blank weeks don't cost him his role ({se.role_rate:.2f})")
+check("injured" in se.role_note and "benched" not in se.role_note,
+      "read as injury, not benching, though it started before the window")
+check(se.xg_adj > 0.3, f"his xG/xA lifts his projection (+{se.xg_adj:.2f}/90)")
 check(wi.role_rate < 0.35, f"Wissa's benching does count ({wi.role_rate:.2f})")
 check("benched" in wi.role_note and "poor form" in wi.role_note,
       "Wissa: benched after poor form")
@@ -244,6 +251,8 @@ print("core players are never waiver fodder")
 check(tk.core, f"Tarkowski is core (top {season.CORE_N['DEF']} DEF when fit)")
 o, a = tmap["O'Nien"], tmap["Anthony"]
 check(o["drop"] is not tk, f"O'Nien does not drop Tarkowski (drops {o['drop'].name if o['drop'] else '-'}: {o['drop_why']})")
+check(all(t["drop"] is not se for t in tg if t["p"].pos == "MID"),
+      "no midfield claim drops Semenyo")
 check(a["drop"] is not se, f"Anthony does not drop Semenyo (drops {a['drop'].name if a['drop'] else '-'}: {a['drop_why']})")
 order = [p.name for p in drop_candidates(players, mine, owned)]
 check(order.index("Tarkowski") > order.index("Kayode"), "Kayode goes before Tarkowski")
