@@ -613,7 +613,7 @@ def main() -> None:
                 print(f"  (headlines skipped: {exc})")
             payload = mobile_mod.build_payload(players, SNAP, my_ids, owned,
                                                mine_now, details, error,
-                                               news=news_ctx)
+                                               news=news_ctx, owners=owners)
             out = os.path.abspath(args.out)
             written = mobile_mod.write_site(payload, out, repo=args.repo,
                                             status_log=SNAP.get("status_log"))
@@ -622,6 +622,7 @@ def main() -> None:
             print(f"  {who['team'] if who else chosen}: GW{gw} played, "
                   f"{len(payload['claims'])} free agents scored, "
                   f"XI {payload['xi']} pts/wk")
+            print(f"  {len(payload.get('trades', []))} trade ideas")
             print(f"  wrote {len(written)} files to {out}")
             return
 

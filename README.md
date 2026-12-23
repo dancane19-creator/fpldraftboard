@@ -44,8 +44,22 @@ to submit them. Three ways to look at it:
   the teammates at his position who are most likely to replace him (judged by
   who got the minutes most recently). That's how Gomes's chance of starting
   rises with Goretzka injured.
-- **Core**: the top 6 GK / 20 DEF / 20 MID / 10 FWD in the league by when-fit
-  value are never offered as a drop unless the claim is better by 10%+.
+- **Core**: the top 6 GK / 20 DEF / 20 MID / 10 FWD in the league by quality
+  when they play (points per 90 with xG/xA, blended with the preseason
+  projection), among players who start when fit over the season. Never offered
+  as a drop unless the claim is 25%+ better on the same measure. Bench cameos
+  while FPL has a player flagged, or straight after he went off at half-time,
+  count as easing back, not being dropped.
+
+### Trades tab
+
+`trades.py` ranks your starters at each position against the league ("FWD 9th
+of 10") and searches every other squad for 1-for-1 swaps and 2-for-2 swaps
+across two positions (Draft trades keep both teams at 2/5/5/3, so that's how
+midfield depth buys a striker). Both sides are scored with the same best-XI
+model as claims; ideas that hurt the other manager are dropped, core players
+only go out for someone better, and asking for a manager's best player in a
+two-for-one-quality deal is labelled a long shot.
 - **Players who left the league** never appear as claims.
 
 `py waiver_test.py` replays the real cases (Watkins, Delap, Wissa,
@@ -498,6 +512,7 @@ python3 draft.py --snapshot mock_snapshot.json --teams 8 live
 | `season.py` | in-season projections and gain-over-your-starter scoring |
 | `waivers.py` | the desktop waiver page |
 | `role.py` | why a player missed games, deputies, next man up |
+| `trades.py` | position needs and trade ideas |
 | `waiver_test.py` | regression test for the waiver model |
 | `mobile.py` | the phone waiver page, Wi-Fi and GitHub-hosted |
 | `news.py` | headlines from open RSS feeds for the player sheet |

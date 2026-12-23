@@ -54,6 +54,10 @@ YELLOW_BANS = ((5, 19, 1), (10, 32, 2))
 # Started but went off before this many minutes, then missed games: injured.
 EARLY_EXIT = 60
 
+# Went off at or before half-time: the bench cameos that follow are him
+# being eased back, not dropped (Cunha GW11-13: off at 45', then 27' and 29').
+HALF_TIME_EXIT = 50
+
 # A start that only happened because the regular was out counts this much
 # toward the deputy's role once the regular is fit.
 DEPUTY_CREDIT = 0.35
@@ -123,8 +127,8 @@ def _flag_kind(entry) -> str | None:
         return "ban"
     if st in ("i", "n", "u"):
         return "injury"
-    if st == "d" and (ch is None or ch <= 50):
-        return "injury"
+    if st == "d":
+        return "injury"                       # didn't play while flagged doubtful
     return None
 
 
@@ -144,6 +148,9 @@ def history(p, rec: dict, played: dict, log: dict, season_yel: float | None) -> 
         elif mt.m > 0:
             mt.kind = "start" if mt.st > 0 else "sub"
             ban_left = 0                      # he's playing, so no ban now
+            # A cameo while FPL had him flagged is fitness management.
+            if mt.kind == "sub" and _flag_kind((log.get(str(g)) or {}).get(str(p.draft_id))):
+                mt.kind, mt.why = "return", "flagged, eased back"
         elif ban_left > 0:
             mt.kind, mt.why = "ban", ban_why
             ban_left -= 1
@@ -164,6 +171,7 @@ def history(p, rec: dict, played: dict, log: dict, season_yel: float | None) -> 
                         ban_left, ban_why = max(ban_left, n), f"{thr} yellows by GW{g}"
         out.append(mt)
     _before_debut(p, out)
+    _after_early_exit(out)
     # How often he started before the window opened, from season totals: the
     # only evidence of whether he was a regular when a run of blank weeks
     # starts right at the beginning of the window (Semenyo, hurt in GW7).
@@ -172,6 +180,18 @@ def history(p, rec: dict, played: dict, log: dict, season_yel: float | None) -> 
     pre_rate = min(1.0, pre_starts / pre_gws) if pre_gws > 0 and pre_starts >= 0 else None
     _explain_streaks(p, out, pre_rate)
     return out
+
+
+def _after_early_exit(ms: list[Match]) -> None:
+    """Bench cameos straight after going off at half-time are him being
+    eased back from a knock: half-weight evidence, like any return."""
+    live = [m for m in ms if m.kind != "blank"]
+    for i, m in enumerate(live):
+        if m.kind == "start" and m.m <= HALF_TIME_EXIT and not m.red:
+            for n in live[i + 1:i + 3]:
+                if n.kind != "sub":
+                    break
+                n.kind, n.why = "return", f"eased back after going off at {int(m.m)}' in GW{m.gw}"
 
 
 def _before_debut(p, ms: list[Match]) -> None:
@@ -342,6 +362,7 @@ def assign(players, snap: dict) -> None:
 def _set_role(p, ms: list[Match], gw: int, deputy: set[int] = frozenset()) -> None:
     recent, den, starts, n_av, subs = sample(ms, deputy)
     season = season_rate(p, ms, gw) if gw else p.start_rate
+    p.season_avail = season
     p.role_rate = blend(recent, den, season)
     p.recent_starts, p.recent_n, p.recent_subs = starts, n_av, subs
     live = [m for m in ms if m.kind != "blank"][-ROLE_WINDOW:]
@@ -381,6 +402,9 @@ def _note(p, live: list[Match]) -> str:
     if ab:
         n_ab = sum(1 for m in getattr(p, "matches", live) if m.kind == "absent")
         bits.append(f"missed {n_ab} (likely injured), {ab[-1].why}")
+    ret = [m for m in live if m.kind == "return" and m.why]
+    if ret:
+        bits.append(f"{len(ret)} bench cameo{'s' if len(ret) > 1 else ''} while easing back")
     unk = [m for m in live if m.kind == "unknown"]
     if unk:
         bits.append(f"missed {len(unk)}, reason unclear")

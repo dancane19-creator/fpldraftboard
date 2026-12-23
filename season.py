@@ -67,10 +67,18 @@ WEEK_DECAY = 0.90
 TAIL_WEEKS = 10
 TAIL_WEIGHT = sum(0.90 ** k for k in range(6, 6 + TAIL_WEEKS))
 
-# The best players at each position, league-wide, by when-fit value. One of
-# these is never suggested as a drop unless the man coming in is better by
-# CORE_MARGIN over the long run; a ban or an injury doesn't change that.
+# Core: the league's best players at each position *when they play*, among
+# established starters. Judged on quality (points per 90 with the xG/xA
+# adjustment, blended with the preseason projection so a few weeks of noise
+# can't knock an elite player off) and on his season-long share of starts,
+# not on the last few weeks: an injury, a ban or being eased back from a
+# knock doesn't make Cunha or Tarkowski less elite. A core player is never
+# suggested as a drop unless the man coming in is better by CORE_MARGIN on
+# the same measure.
 CORE_N = {"GKP": 6, "DEF": 20, "MID": 20, "FWD": 10}
+CORE_MIN_ROLE = 0.60          # a starter when fit, over the season
+CORE_MARGIN = 1.25
+PRIOR_GAMES = 6.0             # preseason projection counts as this many 90s
 
 # Underlying threat. Goals and assists are noisy; xG and xA say what a
 # player's chances were worth. Half the gap between the attacking points his
@@ -82,7 +90,6 @@ CORE_N = {"GKP": 6, "DEF": 20, "MID": 20, "FWD": 10}
 GOAL_PTS = {"GKP": 6, "DEF": 6, "MID": 5, "FWD": 4}
 XG_WEIGHT = 0.5
 XG_CAP = 1.2
-CORE_MARGIN = 1.10
 
 # Fixture difficulty as a multiplier on a week's projection. Modest on
 # purpose: a hard fixture trims a forward's expected points, it doesn't zero
@@ -342,18 +349,42 @@ def enrich(players: list[Player], snap: dict) -> None:
         # with no return date is worth half: he will probably be back, but
         # nobody knows when.
         long_out = p.misses >= HORIZON_GWS and p.back_gw is None
-        p.proj_long = 0.0 if p.left else p.proj_fit * (0.5 if long_out else 1.0)
+        scale = 0.0 if p.left else (0.5 if long_out else 1.0)
 
-    # Core: the best players at each position by long-run value.
-    for pos, n in CORE_N.items():
-        g = sorted((p for p in players if p.pos == pos and not p.left),
-                   key=lambda p: p.proj_long, reverse=True)
-        cut = g[n - 1].proj_long if len(g) >= n else 0.0
-        for p in g:
-            p.core = p.proj_long > 0 and p.proj_long >= cut
+        # Quality when he plays: in-season points per 90 (xG-adjusted)
+        # blended with what the preseason model expected per full game, so a
+        # handful of weeks can't overturn a proven player's level.
+        nineties = p.season_minutes / 90.0
+        prior90 = (p.proj / WEEKS_IN_SEASON / max(0.45, 0.30 + 0.70 * p.start_pct)) \
+            if p.proj > 0 else 0.0
+        if prior90 > 0 and p.p90 > 0:
+            wq = nineties / (nineties + PRIOR_GAMES)
+            p.quality90 = wq * p.p90 + (1.0 - wq) * prior90
+        else:
+            p.quality90 = p.p90 or prior90
+        # Long-run role: half recent, half season, so one managed spell
+        # doesn't define him for the rest of the year.
+        season_av = getattr(p, "season_avail", p.start_rate)
+        role_long = 0.5 * p.role_rate + 0.5 * season_av
+        role_core = max(p.role_rate, season_av)
+        bench = getattr(p, "bench_est", 0.0)
+        if p.season_minutes > 0:
+            p.proj_long = scale * p.quality90 * _fit_mins(role_long, bench) / 90.0
+            p.core_value = scale * p.quality90 * _fit_mins(role_core, bench) / 90.0
+        else:                                 # no minutes yet: preseason only
+            p.proj_long = p.core_value = scale * p.proj_fit
+        p.role_core = role_core
+
+    # Core: the best players at each position by quality when he plays,
+    # among those who start when fit.
     for p in players:
-        if not hasattr(p, "core"):
-            p.core = False
+        p.core = False
+    for pos, n in CORE_N.items():
+        g = sorted((p for p in players if p.pos == pos and not p.left
+                    and p.role_core >= CORE_MIN_ROLE and p.season_minutes >= 270),
+                   key=lambda p: p.quality90, reverse=True)
+        for p in g[:n]:
+            p.core = p.core_value > 0
 
 
 def _fit_mins(role: float, bench: float) -> float:
@@ -590,7 +621,8 @@ def waiver_targets(players: list[Player], owned: set[int], my_ids: set[int],
             opts = []
             for x in by_pos.get(p.pos, []):
                 if getattr(x, "core", False) and \
-                        p.proj_long < x.proj_long * CORE_MARGIN:
+                        getattr(p, "core_value", p.proj_long) < \
+                        getattr(x, "core_value", x.proj_long) * CORE_MARGIN:
                     blocked = True
                     continue
                 trial = [q for q in my_squad if q is not x] + [p]

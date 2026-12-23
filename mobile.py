@@ -140,7 +140,8 @@ def _next_event(snap: dict, gw: int) -> dict:
 
 def build_payload(players: list[Player], snap: dict, my_ids: set[int],
                   owned: set[int], mine: set[int], league: dict | None,
-                  error: str | None = None, news: dict | None = None) -> dict:
+                  error: str | None = None, news: dict | None = None,
+                  owners: dict[int, int] | None = None) -> dict:
     """Everything the phone page renders, already scored.
 
     `league` is the parsed /league/{id}/details response, or None if it could
@@ -190,6 +191,35 @@ def build_payload(players: list[Player], snap: dict, my_ids: set[int],
             r["drop_why"] = t["drop_why"]
             claims.append(r)
 
+    # Trade ideas: needs a map of who owns whom, which the publish step and
+    # the Wi-Fi server both have. Best effort: a failure here never costs the
+    # rest of the board.
+    trade_block = {"needs": [], "trades": []}
+    trade_rows = []
+    if owners and squad:
+        try:
+            import trades as trades_mod
+            names = {}
+            for e in (league or {}).get("league_entries") or []:
+                label = e.get("entry_name") or "?"
+                mgr = f"{e.get('player_first_name', '')} {e.get('player_last_name', '')}".strip()
+                if mgr:
+                    label = f"{label} ({mgr})"
+                for k in ("id", "entry_id"):
+                    if e.get(k) is not None:
+                        names[e[k]] = label
+            trade_block = trades_mod.suggest(players, owners, my_ids, names)
+            seen = {r["i"] for r in squad_rows}
+            for t in trade_block["trades"]:
+                for i in t["get"]:
+                    if i not in seen and i in by_id:
+                        r = _row(by_id[i])
+                        r["owner"] = t["team"]
+                        trade_rows.append(r)
+                        seen.add(i)
+        except Exception as exc:            # noqa: BLE001
+            trade_block = {"needs": [], "trades": [], "error": str(exc)}
+
     # League header: your team, rank, points and the table.
     me, table, lg_name, n_teams = {}, [], "", 0
     if league:
@@ -231,6 +261,9 @@ def build_payload(players: list[Player], snap: dict, my_ids: set[int],
         "xi": round(xi_total, 1),
         "squad": squad_rows,
         "claims": claims,
+        "needs": trade_block.get("needs", []),
+        "trades": trade_block.get("trades", []),
+        "trade_players": trade_rows,
         "owned": len(owned),
         "horizon": HORIZON_GWS,
         "news": {"at": (news or {}).get("at", 0),
@@ -263,6 +296,7 @@ class MobileFeed:
         self.reload = reload
         self.owned: set[int] = set()
         self.mine: set[int] = set()
+        self.owners: dict[int, int] = {}
         self.league: dict | None = None
         self.error: str | None = None
         self.news: dict | None = None
@@ -296,6 +330,7 @@ class MobileFeed:
         with self._lock:
             self.league = details
             self.owned = set(owners)
+            self.owners = dict(owners)
             self.mine = {el for el, ow in owners.items() if ow in self.my_ids}
             self.error = None
 
@@ -315,9 +350,10 @@ class MobileFeed:
         with self._lock:
             players, snap = self.players, self.snap
             my_ids, owned, mine = self.my_ids, set(self.owned), set(self.mine)
+            owners = dict(self.owners)
             league, error = self.league, self.error
         body = build_payload(players, snap, my_ids, owned, mine, league, error,
-                             news=self.news)
+                             news=self.news, owners=owners)
         with self._lock:
             self._payload = body
 
@@ -501,6 +537,14 @@ PAGE = r"""<!DOCTYPE html>
   .tag.r{background:color-mix(in srgb,var(--crit) 18%,transparent);color:var(--crit)}
   .tag.c{background:color-mix(in srgb,var(--good,#1a7f37) 16%,transparent);color:var(--good,#1a7f37)}
   .note{font-size:12px;color:var(--ink-2);margin-top:2px}
+  .needrow{display:flex;gap:10px;align-items:baseline;padding:8px 0;border-bottom:1px solid var(--line)}
+  .needrow b{width:40px;flex:none}
+  .needrow .st{white-space:nowrap;flex:none}
+  .trade{padding:12px 0;border-bottom:1px solid var(--line)}
+  .trade .tw{font-weight:700;margin-bottom:4px}
+  .trade .tl{margin:2px 0}
+  .trade .tl .small{display:inline-block;width:34px}
+  .tp{font-weight:600;text-decoration:underline;text-decoration-color:var(--line);cursor:pointer}
   .note.opp{color:var(--good,#1a7f37);font-weight:600}
   .mx{display:flex;gap:4px;flex-wrap:wrap;margin:2px 0 6px}
   .mx i{font-style:normal;display:inline-flex;flex-direction:column;align-items:center;
@@ -591,6 +635,7 @@ PAGE = r"""<!DOCTYPE html>
 <div class="seg" id="tabs">
   <button data-t="claims" class="on">Claims</button>
   <button data-t="squad">Squad</button>
+  <button data-t="trades">Trades</button>
   <button data-t="league">League</button>
 </div>
 
@@ -618,6 +663,24 @@ PAGE = r"""<!DOCTYPE html>
       what losing him costs your XI per week. <b>Core</b> players are among the
       league's best at their position when fit and are never the suggested drop.</div>
     <div id="squad"></div>
+  </div>
+</section>
+
+<section id="tab-trades" hidden>
+  <div class="card">
+    <h3>Where you're short</h3>
+    <div class="hint">Your long-run starters' average when-fit points at each
+      position, ranked against the league (1 = best).</div>
+    <div id="needs"></div>
+  </div>
+  <div class="card">
+    <h3>Trade ideas</h3>
+    <div class="hint">Draft trades keep both squads at 2/5/5/3, so it's a
+      straight swap at one position, or two positions each way (how depth in
+      midfield buys you a striker). Both sides are scored with the same model as
+      claims: <b>you</b> and <b>them</b> are what each best XI gains per week.
+      Core players only go out for someone better. Tap a name for details.</div>
+    <div id="trades"></div>
   </div>
 </section>
 
@@ -745,7 +808,7 @@ function render(){
   else b.hidden=true;
 
   document.querySelectorAll(".hz").forEach(e=>e.textContent=D.horizon||6);
-  renderClaims(); renderSquad(); renderTable();
+  renderClaims(); renderSquad(); renderTrades(); renderTable();
   document.getElementById("upd").textContent=`board ${ago(D.built)} · data ${D.data_age_h}h old`;
 }
 
@@ -800,7 +863,25 @@ function renderTable(){
 /* The player sheet: what Yahoo shows when you tap a name, built from FPL's
    official note plus whatever headlines matched. */
 function findPlayer(id){
-  return (D.claims||[]).find(r=>r.i===id) || (D.squad||[]).find(r=>r.i===id);
+  return (D.claims||[]).find(r=>r.i===id) || (D.squad||[]).find(r=>r.i===id)
+      || (D.trade_players||[]).find(r=>r.i===id);
+}
+function renderTrades(){
+  const N=D.needs||[], T=D.trades||[];
+  document.getElementById("needs").innerHTML = N.length ? N.map(n=>{
+    const bad=n.rank>Math.ceil(n.of*0.6), good=n.rank<=Math.ceil(n.of*0.3);
+    return `<div class="needrow"><b>${n.pos}</b><span class="st ${good?"hi":bad?"lo":"mid"}">${n.rank} of ${n.of}</span>
+      <span class="small">${n.avg.toFixed(1)}/wk vs league ${n.league.toFixed(1)}${n.weakest?` &middot; weakest starter ${esc(n.weakest)}`:""}</span></div>`;
+  }).join("") : `<div class="empty">Needs the league's ownership; shows on the next build.</div>`;
+  const nm=(ids,names)=>ids.map((i,k)=>`<span class="tp" data-tp="${i}">${esc(names[k])}</span>`).join(" + ");
+  document.getElementById("trades").innerHTML = T.length ? T.map(t=>`
+    <div class="trade">
+      <div class="tw">${esc(t.team)} <span class="tag ${t.fair==="win-win"?"c":t.fair==="fair"?"":"r"}">${esc(t.fair)}</span><span class="tag">${t.shape}</span>${(t.fixes||[]).map(f=>`<span class="tag c">fixes ${f}</span>`).join("")}</div>
+      <div class="tl"><span class="small">Give</span> ${nm(t.give,t.give_n)}</div>
+      <div class="tl"><span class="small">Get</span> ${nm(t.get,t.get_n)}</div>
+      <div class="small">You <b class="${t.you>0?"up":"down"}">${t.you>0?"+":""}${t.you.toFixed(1)}</b> pts/wk &middot; them <b class="${t.them>=0?"up":"down"}">${t.them>=0?"+":""}${t.them.toFixed(1)}</b></div>
+      ${t.why?`<div class="note">${esc(t.why)}</div>`:""}
+    </div>`).join("") : `<div class="empty">No trade that helps you without hurting them on these numbers.</div>`;
 }
 function ago2(ts){ if(!ts) return ""; const d=(Date.now()/1000-ts)/3600;
   return d<1?"just now":d<24?`${Math.round(d)}h ago`:`${Math.round(d/24)}d ago`; }
@@ -818,7 +899,8 @@ function openSheet(id){
       ${p.nw?esc(p.nw):(a.k==="ok"?"No injury or suspension note from FPL.":"")}
       <div class="small">${p.pn!=null?`Chance of playing next round: ${Math.round(p.pn*100)}%`:""}${p.bk?` &middot; back for GW${p.bk}${p.ms?` (misses ${p.ms} more)`:""}`:(p.ms>=(D.horizon||6)?` &middot; no return date, treated as out for the next ${D.horizon||6} GWs`:"")}${p.na?` &middot; FPL note ${esc(p.na)}`:""}</div>
     </div>`;
-  const why = isClaim ? `
+  const why = p.owner ? `
+    <div class="sec"><h4>Trade target</h4><div class="box">Owned by ${esc(p.owner)}. When fit ${(p.pl||p.pf).toFixed(1)}/wk${p.core?" &middot; core":""}.</div></div>` : isClaim ? `
     <div class="sec"><h4>Why he is here</h4>
       <div class="box"><b class="${p.gain>0?"up":"down"}">${p.gain>0?"+":""}${p.gain.toFixed(1)} pts/wk</b> to your best XI if he comes in for <b>${esc(p.drop||"-")}</b>${p.drop_why?` (${esc(p.drop_why)})`:""}.
         <div class="small">Next ${H} GWs: him ${p.p4.toFixed(1)} vs ${drop?`${esc(drop.n)} ${drop.p4.toFixed(1)}`:"-"} &middot; next GW alone ${p.gn>0?"+":""}${(p.gn||0).toFixed(1)} &middot; when fit ${(p.pl||p.pf).toFixed(1)}/wk vs ${drop?(drop.pl||drop.pf).toFixed(1):"-"}. Every ${p.pos} you own was tried as the drop (core players only if he is clearly better); this one costs least.</div>
@@ -826,7 +908,7 @@ function openSheet(id){
     <div class="sec"><h4>On your team</h4>
       <div class="box">${p.starter?"In your best XI for next gameweek.":"On your bench for next gameweek."}${p.repl?` Cheapest ${p.pos} to lose.`:""}
         ${p.core?`<div class="small"><b>Core:</b> one of the best ${p.pos}s in the league when fit. Never suggested as a drop unless the claim is clearly better.</div>`:""}
-        <div class="small">Losing him costs your XI ${(p.cost||0).toFixed(1)} pts/wk &middot; next ${H} GWs: ${p.p4.toFixed(1)} pts${p.pf!=null&&Math.abs(p.pf-p.pw)>0.05?` &middot; ${p.pf.toFixed(1)}/wk when fully fit`:""}${p.rn>=2?` &middot; started ${p.rs} of last ${p.rn}`:""}</div>
+        <div class="small">${(p.cost||0)>0.05?`Losing him costs your XI ${p.cost.toFixed(1)} pts/wk`:"A replacement-level free agent projects about as well short-term"} &middot; next ${H} GWs: ${p.p4.toFixed(1)} pts${p.pf!=null&&Math.abs(p.pf-p.pw)>0.05?` &middot; ${p.pf.toFixed(1)}/wk when fully fit`:""}${p.rn>=2?` &middot; started ${p.rs} of last ${p.rn}`:""}</div>
       </div></div>`;
   const fixes=(p.nx||[]).map(f=>`<div class="fixrow"><span>GW${f.gw} &middot; ${kick(f.t)}</span><span>${f.h?"vs":"@"} ${esc(f.opp)} <i class="d d${f.d}">${f.d}</i></span></div>`).join("");
   const hl=(p.hl||[]).map(h=>`<a class="hl" href="${esc(h.u)}" target="_blank" rel="noopener">${esc(h.t)}<span class="src">${esc(h.src)} &middot; ${ago2(h.d)}</span></a>`).join("");
@@ -835,7 +917,7 @@ function openSheet(id){
     <div class="handle"></div>
     <button class="close" id="sheetClose" aria-label="close">&times;</button>
     <h2>${esc(p.fn||p.n)}</h2>
-    <div class="who">${p.pos} &middot; ${esc(p.club||p.tm)}${fixLine(p)?` &middot; next: ${fixLine(p)}`:""}</div>
+    <div class="who">${p.pos} &middot; ${esc(p.club||p.tm)}${p.owner?` &middot; owned by ${esc(p.owner)}`:""}${fixLine(p)?` &middot; next: ${fixLine(p)}`:""}</div>
     <div class="kpis">
       <div class="kpi"><b>${p.pw.toFixed(1)}</b><span>proj pts / wk</span></div>
       <div class="kpi"><b>${Math.round((p.rr??p.sr)*100)}%</b><span>starts when fit${p.rn>=2?` &middot; ${p.rs}/${p.rn} lately`:""}</span></div>
@@ -853,6 +935,8 @@ function openSheet(id){
 function closeSheet(){ document.getElementById("sheet").hidden=true; document.getElementById("scrim").hidden=true; document.body.style.overflow=""; }
 
 document.addEventListener("click",e=>{
+  const tp=e.target.closest("[data-tp]");
+  if(tp){ openSheet(+tp.dataset.tp); return; }
   const pin=e.target.closest("[data-pin]");
   if(pin){ const id=+pin.dataset.pin; pinned.has(id)?pinned.delete(id):pinned.add(id); savePins(); renderClaims(); return; }
   if(e.target.id==="scrim"||e.target.id==="sheetClose"){ closeSheet(); return; }
@@ -860,7 +944,7 @@ document.addEventListener("click",e=>{
   const row=e.target.closest(".row,[data-id].sq"); if(row){ openSheet(+row.dataset.id); return; }
   const tb=e.target.closest("#tabs button");
   if(tb){ tab=tb.dataset.t; [...tb.parentNode.children].forEach(c=>c.classList.toggle("on",c===tb));
-    ["claims","squad","league"].forEach(t=>document.getElementById("tab-"+t).hidden=(t!==tab)); window.scrollTo(0,0); return; }
+    ["claims","squad","trades","league"].forEach(t=>document.getElementById("tab-"+t).hidden=(t!==tab)); window.scrollTo(0,0); return; }
   const ch=e.target.closest("#chips button");
   if(ch){ posFilter=ch.dataset.v||null; [...ch.parentNode.children].forEach(c=>c.classList.toggle("on",c===ch)); renderClaims(); return; }
   if(e.target.id==="refresh"){ poll(true); }

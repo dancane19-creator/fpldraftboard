@@ -116,9 +116,11 @@ squad = [
     make("Tarkowski", "DEF", "EVE", pts=58, recent=[S, S, S, S, R, B, B, B],
          season_extra=FULL),
     make("O.Dango", "MID", "BRE", pts=80, recent=ALL8, season_extra=FULL),
-    make("Cunha", "MID", "MUN", pts=50, recent=[S, S, s(20), S, S, B, S, S],
-         season_extra=(450, 5), status="d", news="Unspecified injury",
-         chance=75),
+    # The real GW9-16 run: off at 45' in GW11, two bench cameos easing back,
+    # a start, a missed week, then 11' while FPL had him at 75%. 63 points
+    # in 883 minutes: elite when he plays.
+    make("Cunha", "MID", "MUN", pts=63, recent=[X(65), S, X(45), s(27), s(29), X(68), B, s(11)],
+         season_extra=(548, 6), xg=(4.0, 2.0, 6, 3), proj=160.0, start_pct=0.85),
     make("Ndiaye", "MID", "MCI", pts=52, recent=ALL8, season_extra=FULL),
     # The real GW15 pattern: hurt in GW7, before the window opened, so the
     # early exit is never seen. Five weeks with no minutes, back via the
@@ -158,6 +160,9 @@ free = [
     make("O'Nien", "DEF", "SUN", pts=58, recent=ALL8, season_extra=FULL),
     make("Anthony", "MID", "BRE", pts=56, recent=[S, S, S, s(30), S, S, S, S],
          season_extra=FULL),
+    make("Okafor", "MID", "LEE", pts=62, recent=[S, S, S, S, S, X(45), B, S],
+         season_extra=(540, 6), xg=(3.0, 2.0, 5, 3)),
+    make("Bobb", "MID", "FUL", pts=68, recent=ALL8, season_extra=FULL),
 ]
 
 # Everyone else in the league, owned by other managers, so "core" means
@@ -185,7 +190,8 @@ deputy_case = [
 
 others += [make("WOL-gk", "GKP", "WOL", pts=20, recent=ALL8, season_extra=FULL)]
 players = squad + villa + free + others + deputy_case
-SNAP = snapshot(players)
+_cunha = next(p for p in players if p.name == "Cunha")
+SNAP = snapshot(players, log={str(GW): {str(_cunha.draft_id): ["d", 75]}})
 enrich(players, SNAP)
 mine = {p.draft_id for p in squad}
 owned = {p.draft_id for p in players if p not in free}
@@ -259,6 +265,15 @@ check(order.index("Tarkowski") > order.index("Kayode"), "Kayode goes before Tark
 mids = [n for n in order if by[n].pos == "MID"]
 check(mids[0] != "Semenyo", f"Semenyo is not the first MID to drop ({mids})")
 
+print("elite players kept")
+cu = by["Cunha"]
+print("   ", show("Cunha"), f"quality {cu.quality90:.2f}/90")
+check(cu.core, "Cunha is core (quality when he plays, not his last six weeks)")
+check(cu.role_rate > 0.5, f"cameos while easing back don't read as benched ({cu.role_rate:.2f})")
+for n in ("Okafor", "Bobb"):
+    check(tmap[n]["drop"] is not cu,
+          f"{n} does not drop Cunha (drops {tmap[n]['drop'].name if tmap[n]['drop'] else '-'})")
+
 print("next man up")
 go = by["Gomes"]
 print(f"    Gomes role {go.role_rate:.2f} -> weeks {[round(r, 2) for r in go.role_weeks]} {go.opp_note!r}")
@@ -273,6 +288,35 @@ check(gr.role_rate > 0.6, f"Goretzka measured from his debut, not GW1 ({gr.role_
 print("the Thomas-Asante claim still holds")
 t = tmap["Thomas-Asante"]
 check(t["drop"] is wi, f"drops Wissa ({t['drop_why']})")
+
+print("trade ideas")
+import random
+import trades as trades_mod
+rng = random.Random(3)
+pool = {pos: [p for p in others + villa if p.pos == pos and not p.name.endswith("-gk")]
+        for pos in ("GKP", "DEF", "MID", "FWD")}
+for v in pool.values():
+    rng.shuffle(v)
+owners = {p.draft_id: 1 for p in squad}
+for e in range(2, 11):
+    for pos, n in (("GKP", 2), ("DEF", 5), ("MID", 5), ("FWD", 3)):
+        for _ in range(n):
+            if pool[pos]:
+                owners[pool[pos].pop().draft_id] = e
+tr = trades_mod.suggest(players, owners, {1})
+pid = {p.draft_id: p for p in players}
+check(len(tr["needs"]) == 4 and len(tr["trades"]) > 0, f"{len(tr['trades'])} trade ideas, needs for 4 positions")
+check(all(sorted(pid[i].pos for i in x["give"]) == sorted(pid[i].pos for i in x["get"])
+          for x in tr["trades"]), "every trade keeps both squads 2/5/5/3")
+check(all(x["you"] >= trades_mod.MIN_GAIN for x in tr["trades"]), "every trade helps you")
+bad = [x for x in tr["trades"] for i in x["give"] if pid[i].core and not any(
+       pid[j].pos == pid[i].pos and trades_mod._cv(pid[j]) >= trades_mod._cv(pid[i]) for j in x["get"])]
+check(not bad, "no core player traded for someone worse")
+check(any("FWD" in x["fixes"] for x in tr["trades"]) or tr["needs"][3]["rank"] <= 3,
+      "a weak forward line gets a trade that fixes FWD")
+for x in tr["trades"][:4]:
+    print(f"    {x['team']:<10} give {' + '.join(x['give_n']):<22} get {' + '.join(x['get_n']):<16} "
+          f"you {x['you']:+.2f} them {x['them']:+.2f} {x['fair']} fixes {x['fixes']}")
 
 print("claim order")
 print("   ", "\n     ".join(
