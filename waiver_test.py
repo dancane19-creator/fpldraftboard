@@ -33,7 +33,7 @@ def note(days: int) -> str:
 GW = 15
 WINDOW = list(range(GW - 7, GW + 1))          # GW8..GW15, as fetch_recent keeps
 EVENTS = [{"id": GW + 1 + k, "deadline_time": f"{d(2 + 7 * k).isoformat()}T11:00:00Z"}
-          for k in range(8)]
+          for k in range(38 - GW)]
 
 
 def fixtures(diffs):
@@ -317,6 +317,96 @@ check(any("FWD" in x["fixes"] for x in tr["trades"]) or tr["needs"][3]["rank"] <
 for x in tr["trades"][:4]:
     print(f"    {x['team']:<10} give {' + '.join(x['give_n']):<22} get {' + '.join(x['get_n']):<16} "
           f"you {x['you']:+.2f} them {x['them']:+.2f} {x['fair']} fixes {x['fixes']}")
+
+print("tonight's real board (GW16, 23 Dec): McBurnie, 73 pts, out 3-4 weeks")
+from types import SimpleNamespace as NS
+from season import can_replace, estimate_return, return_gw
+
+
+def real(n, pos, tp, mn, pf, pl, core=False, miss=0, rr=1.0):
+    """A row as published: pf = per week when fit now, pl = long run."""
+    _next_id[0] += 1
+    q = Player(draft_id=_next_id[0], code=0, name=n, full_name=n, pos=pos, team=n,
+               team_short="X", price=5, draft_rank=1, ep_next=0, status="i" if miss else "a",
+               chance=1, news="", pens=None, corners=None, freekicks=None,
+               last_season_pts=None, last_season_mins=None)
+    q.season_points, q.season_minutes, q.role_rate, q.core = tp, mn, rr, core
+    q.proj_fit, q.proj_week = pf, 0.0 if miss else pf
+    q.asset, q.asset_now, q.core_value, q.proj_long = pl, pf, max(pf, pl), pl
+    q.weeks = [0.0 if k < miss else pf for k in range(6)]
+    q.misses, q.back_gw = miss, (17 + miss if miss else None)
+    q.out_for_season = q.never_drop = False
+    q.recent_n, q.recent_starts, q.role_note = 6, 5, ""
+    return q
+
+
+rs = [real(*r) for r in [
+    ("Trafford", "GKP", 83, 1440, 5.19, 4.8, True), ("Roefs", "GKP", 58, 1440, 3.62, 3.48),
+    ("De Cuyper", "DEF", 105, 1314, 7.32, 6.14, True), ("Jacquet", "DEF", 70, 1402, 4.74, 4.16, True),
+    ("Ajayi", "DEF", 73, 1391, 4.76, 3.66), ("Tarkowski", "DEF", 58, 1119, 4.37, 4.21, True),
+    ("Kayode", "DEF", 59, 1281, 4.11, 3.3), ("O.Dango", "MID", 68, 893, 5.68, 4.33, True),
+    ("Ndoye", "MID", 52, 880, 4.4, 3.33), ("Ndiaye", "MID", 56, 1156, 3.96, 3.24),
+    ("Semenyo", "MID", 43, 703, 3.62, 3.57, True), ("Cunha", "MID", 63, 883, 3.31, 3.47, True, 0, 0.42),
+    ("Thomas-Asante", "FWD", 47, 871, 3.73, 2.6), ("Delap", "FWD", 55, 1060, 4.3, 3.43),
+    ("McBurnie", "FWD", 73, 1204, 4.79, 3.86, False, 4)]]
+rf = [real(*r) for r in [
+    ("Welbeck", "FWD", 17, 400, 2.28, 1.82, False, 0, 0.47), ("Osula", "FWD", 29, 665, 2.29, 1.92, False, 0, 0.58),
+    ("Gonzalo", "FWD", 29, 993, 1.86, 2.03, False, 0, 0.33), ("Zirkzee", "FWD", 18, 346, 2.2, 1.29, False, 0, 0.42),
+    ("Okafor", "MID", 49, 735, 4.72, 3.24, False, 0, 0.88), ("Upgrade", "FWD", 80, 1300, 5.4, 5.2)]]
+rf[0].weeks = [3.4] * 6                       # Welbeck while Emegha is out
+rmine = {q.draft_id for q in rs}
+rt = {x["p"].name: x for x in waiver_targets(rs + rf, set(rmine), rmine)}
+for n in ("Welbeck", "Osula", "Gonzalo", "Zirkzee"):
+    check(rt[n]["drop"] is None and not rt[n]["rec"], f"{n}: hold ({rt[n]['drop_why']})")
+check(rt["Upgrade"]["rec"] and rt["Upgrade"]["drop"].name == "Thomas-Asante",
+      "a forward who really is better replaces Thomas-Asante, not McBurnie")
+print(f"    Okafor: {'drop ' + rt['Okafor']['drop'].name if rt['Okafor']['drop'] else 'hold'} {rt['Okafor']['drop_why']}")
+order = [q.name for q in season.drop_order(rs) if q.pos == "FWD"]
+check(order == ["Thomas-Asante", "Delap", "McBurnie"], f"forwards to let go, in order: {order}")
+
+print("no-date injuries get a typical recovery time")
+mc = by["McBurnie"]
+mc.news_added = TODAY.isoformat()
+_, miss = return_gw(mc, SNAP)
+check(3 <= miss <= 6 and mc.back_est, f"thigh, no date: misses about {miss}, not the season")
+back, miss = return_gw(mc, SNAP, overrides={"return": {"McBurnie": d(21).isoformat()}})
+check(miss == 3 and not mc.back_est, f"overrides.json date is used (misses {miss})")
+mc.news = "ACL injury - Unknown return date"
+back, miss = return_gw(mc, SNAP)
+check(back is None and miss == 38 - GW, "ACL: out for the season, droppable")
+mc.news = "Thigh injury - Unknown return date"
+
+print("the rule holds for everyone, not just the names above")
+rng2 = random.Random(11)
+pool_all = [p for p in players if not p.left]
+broken = checked = 0
+flips = []
+for trial in range(60):
+    sq = []
+    for pos, n in (("GKP", 2), ("DEF", 5), ("MID", 5), ("FWD", 3)):
+        sq += rng2.sample([p for p in pool_all if p.pos == pos], n)
+    ids = {p.draft_id for p in sq}
+    # Hurt one of them for four weeks: nobody new may be offered his spot.
+    v = rng2.choice(sq)
+    before = {q.draft_id for q in pool_all if q.pos == v.pos and q.draft_id not in ids
+              and can_replace(q, v)[0]}
+    saved = v.weeks, v.misses, v.back_gw, v.play_next
+    v.weeks, v.misses, v.back_gw, v.play_next = [0.0] * 4 + v.weeks[4:], 4, GW + 5, 0.0
+    after = {q.draft_id for q in pool_all if q.pos == v.pos and q.draft_id not in ids
+             and can_replace(q, v)[0]}
+    flips += [v.name] if before != after else []
+    for x in waiver_targets(pool_all, ids, ids):
+        if x["drop"] is not None and not x["drop"].out_for_season:
+            checked += 1
+            healthy = sum(1 for q in sq if q.pos == x["drop"].pos and q.weeks[0] > 0)
+            if healthy >= season.FORMATION[x["drop"].pos][0]:
+                new = 0.5 * (x["p"].asset + x["p"].asset_now)
+                broken += new < x["drop"].asset * season.KEEP_MARGIN - 1e-9
+    v.weeks, v.misses, v.back_gw, v.play_next = saved
+check(not flips, "an injury never makes anyone droppable who wasn't before")
+check(checked > 500 and not broken, f"{checked} suggested drops in 60 random squads, none for a worse player")
+check(all(sum(pid[i].asset for i in x["get"]) >= sum(pid[i].asset for i in x["give"]) - 1e-9
+          for x in tr["trades"]), "no trade gives up more value than it brings back")
 
 print("claim order")
 print("   ", "\n     ".join(

@@ -101,7 +101,7 @@ def _row(p: Player) -> dict:
         "rnote": getattr(p, "role_note", "") or "",
         "onote": getattr(p, "opp_note", "") or "",
         "core": bool(getattr(p, "core", False)),
-        "pl": round(getattr(p, "proj_long", 0.0), 2),
+        "pl": round(getattr(p, "asset", getattr(p, "proj_long", 0.0)), 2),
         "rw": round((getattr(p, "role_weeks", None) or [p.role_rate if hasattr(p, "role_rate") else 0])[0], 2),
         "mx": [[m.gw, _MATCH_CODE.get(m.kind, "?"), int(m.m)]
                for m in getattr(p, "matches", [])],
@@ -115,6 +115,7 @@ def _row(p: Player) -> dict:
         "nw": (p.news or "")[:140],
         "na": (p.news_added or "")[:10],
         "bk": getattr(p, "back_gw", None), "ms": int(getattr(p, "misses", 0)),
+        "be": bool(getattr(p, "back_est", False)),
         "hl": getattr(p, "headlines", [])[:3],
         "s": f"{p.name} {p.full_name}".lower(),
     }
@@ -189,6 +190,7 @@ def build_payload(players: list[Player], snap: dict, my_ids: set[int],
             r["drop"] = d.name if d else ""
             r["drop_i"] = d.draft_id if d else None
             r["drop_why"] = t["drop_why"]
+            r["rec"] = t["rec"]
             claims.append(r)
 
     # Trade ideas: needs a map of who owns whom, which the publish step and
@@ -537,6 +539,7 @@ PAGE = r"""<!DOCTYPE html>
   .tag.r{background:color-mix(in srgb,var(--crit) 18%,transparent);color:var(--crit)}
   .tag.c{background:color-mix(in srgb,var(--good,#1a7f37) 16%,transparent);color:var(--good,#1a7f37)}
   .note{font-size:12px;color:var(--ink-2);margin-top:2px}
+  .hold{padding:10px 12px;margin:0 0 6px;border-radius:8px;background:var(--sunk);font-size:14px}
   .needrow{display:flex;gap:10px;align-items:baseline;padding:8px 0;border-bottom:1px solid var(--line)}
   .needrow b{width:40px;flex:none}
   .needrow .st{white-space:nowrap;flex:none}
@@ -644,12 +647,10 @@ PAGE = r"""<!DOCTYPE html>
   <div class="search"><input id="q" placeholder="Search a free agent to pin" autocomplete="off" autocorrect="off" autocapitalize="off"></div>
   <div class="card">
     <h3>Claim order</h3>
-    <div class="hint">Gain is what your <b>best XI</b> adds per week if you make
-      the swap: the next <span class="hz">6</span> gameweeks (injuries, bans,
-      fixtures, teammates' absences) plus the weeks after at each player's
-      when-fit rate. Every same-position player is tried as the drop; bans and
-      injuries don't count against a player's role, and <b>core</b> players
-      are never offered up for someone worse. A pinned long shot at #1 costs nothing: if he
+    <div class="hint">A claim is only suggested if he is <b>clearly better when
+      both are fit</b> than the man he replaces. Injuries and bans never count
+      against someone you own unless his season is over. Gain is what your best
+      XI adds per week from now to the end of the season. A pinned long shot at #1 costs nothing: if he
       is gone the claim falls through. Tap a name for details, the star to pin.</div>
     <div id="claims"></div>
   </div>
@@ -815,10 +816,11 @@ function render(){
 function renderClaims(){
   let rows=(D.claims||[]).map(r=>({...r,pinned:pinned.has(r.i)}));
   if(posFilter) rows=rows.filter(r=>r.pos===posFilter);
-  rows.sort((a,b)=>(b.pinned?1:0)-(a.pinned?1:0)||b.gain-a.gain);
-  const top=rows.slice(0,25);
+  rows.sort((a,b)=>(b.pinned?1:0)-(a.pinned?1:0)||(b.rec?1:0)-(a.rec?1:0)||b.gain-a.gain||(b.pl||0)-(a.pl||0));
+  const top=rows.slice(0,25), nrec=rows.filter(r=>r.rec).length;
+  const head=nrec?"":`<div class="hold"><b>Hold.</b> No free agent${posFilter?" "+posFilter:""} is worth dropping anyone you own for. The best available are listed anyway.</div>`;
   const el=document.getElementById("claims");
-  el.innerHTML = top.length ? top.map((r,i)=>`
+  el.innerHTML = top.length ? head+top.map((r,i)=>`
     <div class="row ${r.pinned?"pin":""}" data-id="${r.i}">
       <div class="rank">${i+1}</div>
       <div class="main">
@@ -827,9 +829,9 @@ function renderClaims(){
           ${role(r)}
           &middot; ${r.pf.toFixed(1)}/wk fit ${flags(r)}${fdr(r)}</div>
         ${r.onote?`<div class="note opp">${esc(r.onote)}</div>`:""}
-        <div class="why">${r.drop?`drop <b>${esc(r.drop)}</b>${r.drop_why?` (${esc(r.drop_why)})`:""}`:"no drop needed"}${r.gn!=null&&Math.abs(r.gn-r.gain)>0.15?` &middot; next GW ${r.gn>0?"+":""}${r.gn.toFixed(1)}`:""}</div>
+        <div class="why">${r.drop?`drop <b>${esc(r.drop)}</b>${r.drop_why?` (${esc(r.drop_why)})`:""}`:`<b>hold</b>${r.drop_why?`: ${esc(r.drop_why)}`:""}`}${r.drop&&!r.rec?" &middot; too small to bother":""}${r.drop&&r.gn!=null&&Math.abs(r.gn-r.gain)>0.15?` &middot; next GW ${r.gn>0?"+":""}${r.gn.toFixed(1)}`:""}</div>
       </div>
-      <div class="gain"><div class="g1 ${r.gain>0?"up":"down"}">${r.gain>0?"+":""}${r.gain.toFixed(1)}</div><div class="g2">pts/wk</div></div>
+      <div class="gain">${r.drop?`<div class="g1 ${r.rec?"up":"down"}">${r.gain>0?"+":""}${r.gain.toFixed(1)}</div><div class="g2">pts/wk</div>`:`<div class="g1">&ndash;</div>`}</div>
       <button class="star" data-pin="${r.i}" aria-label="pin">${r.pinned?"★":"☆"}</button>
     </div>`).join("") : `<div class="empty">No free agents match.</div>`;
 }
@@ -897,9 +899,11 @@ function openSheet(id){
   const availBox = `
     <div class="box"><span class="pill ${a.k}" style="margin:0 6px 0 0">${a.t}</span>
       ${p.nw?esc(p.nw):(a.k==="ok"?"No injury or suspension note from FPL.":"")}
-      <div class="small">${p.pn!=null?`Chance of playing next round: ${Math.round(p.pn*100)}%`:""}${p.bk?` &middot; back for GW${p.bk}${p.ms?` (misses ${p.ms} more)`:""}`:(p.ms>=(D.horizon||6)?` &middot; no return date, treated as out for the next ${D.horizon||6} GWs`:"")}${p.na?` &middot; FPL note ${esc(p.na)}`:""}</div>
+      <div class="small">${p.pn!=null?`Chance of playing next round: ${Math.round(p.pn*100)}%`:""}${p.bk?` &middot; ${p.be?"no date from FPL, estimated back around":"back for"} GW${p.bk}${p.ms?` (misses ${p.ms} more)`:""}`:(p.ms?` &middot; not expected back this season`:"")}${p.na?` &middot; FPL note ${esc(p.na)}`:""}</div>
     </div>`;
-  const why = p.owner ? `
+  const why = (isClaim&&!p.drop) ? `
+    <div class="sec"><h4>Hold</h4><div class="box">Not worth a claim. ${esc(p.drop_why||"")}.
+      <div class="small">Worth ${(p.pl||p.pf).toFixed(1)}/wk when fit. A claim has to be clearly better than the man it replaces with both fit, so an injury or ban never gets a better player dropped.</div></div></div>` : p.owner ? `
     <div class="sec"><h4>Trade target</h4><div class="box">Owned by ${esc(p.owner)}. When fit ${(p.pl||p.pf).toFixed(1)}/wk${p.core?" &middot; core":""}.</div></div>` : isClaim ? `
     <div class="sec"><h4>Why he is here</h4>
       <div class="box"><b class="${p.gain>0?"up":"down"}">${p.gain>0?"+":""}${p.gain.toFixed(1)} pts/wk</b> to your best XI if he comes in for <b>${esc(p.drop||"-")}</b>${p.drop_why?` (${esc(p.drop_why)})`:""}.

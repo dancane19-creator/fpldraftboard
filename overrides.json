@@ -1,0 +1,7 @@
+{
+  "_help": "Your own knowledge, for when FPL's note is vague. 'return': full name -> date he is expected back (YYYY-MM-DD); used only while FPL flags him without a date, ignored once he is fit. 'never_drop': full names the board must never suggest dropping.",
+  "return": {
+    "Oli McBurnie": "2027-01-14"
+  },
+  "never_drop": []
+}

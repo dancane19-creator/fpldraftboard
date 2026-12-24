@@ -271,13 +271,13 @@ function render(){
   }));
   // Pinned first, then by what they actually add (pw is already discounted
   // for start/rotation risk, so this doubles as "most valuable given need").
-  rows.sort((a,b)=> (b.pinned?1:0)-(a.pinned?1:0) || b.gain-a.gain);
+  rows.sort((a,b)=> (b.pinned?1:0)-(a.pinned?1:0) || (b.p.rec?1:0)-(a.p.rec?1:0) || b.gain-a.gain || b.p.as-a.p.as);
   const top = rows.slice(0,14);
 
   document.getElementById("claims").innerHTML = top.length ? top.map((r,i)=>{
-    const p=r.p, drop=p.d?{n:p.d}:weakestAt(p.pos);
+    const p=r.p, drop=p.d?{n:p.d}:null;
     const cls = r.gain>0?"pos-good":"pos-bad";
-    const top1 = (i===0 && !r.pinned)
+    const top1 = (i===0 && !r.pinned && p.rec)
       ? `<div class="top1note">Free claim - if he's already gone this falls
           through to #2 automatically, so there's no downside to aiming high.</div>`
       : "";
@@ -292,8 +292,8 @@ function render(){
           &middot; ${p.pw.toFixed(1)} pts/wk &middot; form ${p.fm.toFixed(1)}
           ${flags(p)}${fdrHtml(p)}</div>
         ${p.onote?`<div class="sm" style="color:#1a7f37;font-weight:600">${p.onote}</div>`:""}
-        <div class="drop">drop <b>${drop?drop.n:"-"}</b>${p.dw?` (${p.dw})`:""}
-          &middot; next GW ${p.gn>0?"+":""}${(p.gn||0).toFixed(1)}</div>
+        <div class="drop">${drop?`drop <b>${drop.n}</b>${p.dw?` (${p.dw})`:""}
+          &middot; next GW ${p.gn>0?"+":""}${(p.gn||0).toFixed(1)}`:`<b>hold</b>${p.dw?`: ${p.dw}`:""}`}</div>
         ${top1}
       </div>
       <div class="gain">
@@ -407,6 +407,7 @@ def build(players: list[Player], my_ids: set[int], owned: set[int],
         rows.append({
             "g": round(t["gain"], 2) if t else None,
             "gn": round(t["gain_next"], 2) if t else None,
+            "rec": bool(t and t["rec"]), "as": round(getattr(p, "asset", 0.0), 2),
             "d": d.name if d else "", "dw": t["drop_why"] if t else "",
             "c": order.get(p.draft_id),
             "rr": round(p.role_rate, 2), "rs": p.recent_starts, "rn": p.recent_n,

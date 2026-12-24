@@ -32,8 +32,10 @@ Two other things the draft model could not do and this one can:
 
 from __future__ import annotations
 
+import json
+import os
 import re
-from datetime import date
+from datetime import date, timedelta
 
 from model import SQUAD_LIMITS, Player
 
@@ -56,16 +58,49 @@ DC_THRESHOLD = {"DEF": 10, "MID": 12, "FWD": 12, "GKP": 999}
 # him dropped for a bench player.
 HORIZON_GWS = 6
 
-# Later weeks count a little less: projections get less certain, and you get
-# another waiver window every week to correct course.
-WEEK_DECAY = 0.90
+# Later weeks count a little less: projections get less certain. Only a
+# little, because a player you drop is gone: a rival picks him up.
+WEEK_DECAY = 0.95
 
-# A drop is permanent, so value beyond the six-week horizon counts too: the
-# rest of the next ten weeks at each player's when-fit rate, decayed. This
-# is what stops an elite defender serving a three-match ban, or a winger
-# coming back from a knock, being thrown away for a short-term fill-in.
-TAIL_WEEKS = 10
-TAIL_WEIGHT = sum(0.90 ** k for k in range(6, 6 + TAIL_WEEKS))
+# Everything after the horizon, to the end of the season, at each player's
+# when-fit rate. enrich() sets this from the gameweeks actually left.
+SEASON_GWS = 38
+_TAIL = {"weeks": 10, "w": sum(WEEK_DECAY ** k for k in range(6, 16))}
+
+
+def _set_tail(weeks_left: int) -> None:
+    n = max(0, weeks_left - HORIZON_GWS)
+    _TAIL["weeks"] = n
+    _TAIL["w"] = sum(WEEK_DECAY ** k for k in range(HORIZON_GWS, HORIZON_GWS + n))
+
+
+# THE KEEP RULE. You never give up the better player for the worse one.
+# "Better" is asset value: points per week when fit, with injuries and bans
+# left out of it entirely, because they end and a drop doesn't. The man coming
+# in has to beat the man going out by KEEP_MARGIN (CORE_MARGIN if he is one
+# of the league's best), or the swap isn't suggested whatever it would add
+# next week. See can_replace() for the few exceptions.
+KEEP_MARGIN = 1.15
+
+# A swap adding less than this per week is noise, not advice.
+MIN_CLAIM_GAIN = 0.15
+
+# Out for at least this share of what's left of the season: he can go.
+SEASON_OVER = 0.6
+
+# Typical total absence in weeks, by the injury named in FPL's note, for when
+# the note gives no date. Rough, on the long side, and shown as an estimate.
+INJURY_WEEKS = (
+    (r"\bacl\b|cruciate|achilles|ruptur", 36),
+    (r"broken|fractur|surgery|operation", 12),
+    (r"\bknee\b|ligament", 8),
+    (r"ankle|foot|shoulder|hamstring", 6),
+    (r"thigh|quad|calf|groin|muscle|hip|back", 5),
+    (r"illness|knock|\bhead\b|concussion|unspecified|fitness", 2),
+)
+DEFAULT_INJURY_WEEKS = 6
+MIN_WEEKS_LEFT = 2      # past the typical time and still no date: 2 more weeks
+OVERRIDES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overrides.json")
 
 # Core: the league's best players at each position *when they play*, among
 # established starters. Judged on quality (points per 90 with the xG/xA
@@ -166,32 +201,85 @@ def parse_return_date(news: str, today: date | None = None) -> date | None:
         return None
 
 
-def return_gw(p: Player, snap: dict, today: date | None = None) -> tuple[int | None, int]:
-    """(first gameweek he can play again, how many of the next HORIZON_GWS
-    he misses). (None, 0) for anyone not flagged.
+def load_overrides(path: str | None = None) -> dict:
+    """The user's own return dates and never-drop list. Missing or broken
+    file means none; it never fails the build."""
+    try:
+        with open(path or OVERRIDES, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        return {"return": dict(d.get("return") or {}),
+                "never_drop": set(d.get("never_drop") or [])}
+    except Exception:
+        return {"return": {}, "never_drop": set()}
 
-    A flagged player with no date in the note is assumed out for the whole
-    horizon, which is the conservative reading and what the note usually
-    means when FPL leaves the date off.
+
+def _iso(v) -> date | None:
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return None
+
+
+def estimate_return(p: Player, today: date) -> date:
+    """When an injured player with no return date is likely back: typical
+    time out for that injury, counted from when FPL posted the note."""
+    news = (p.news or "").lower()
+    weeks = next((w for pat, w in INJURY_WEEKS if re.search(pat, news)),
+                 DEFAULT_INJURY_WEEKS)
+    start = _iso(p.news_added) or today
+    return max(start + timedelta(weeks=weeks), today + timedelta(weeks=MIN_WEEKS_LEFT))
+
+
+def return_gw(p: Player, snap: dict, today: date | None = None,
+              overrides: dict | None = None) -> tuple[int | None, int]:
+    """(first gameweek he can play again, how many gameweeks he misses).
+    (None, 0) for anyone not flagged; a back gameweek of None with misses > 0
+    means he isn't expected back this season.
+
+    Uses the date in FPL's note; failing that the user's overrides.json;
+    failing that a typical recovery time (p.back_est is then True). No date
+    does not mean gone for good: treating it that way is how McBurnie, 73
+    points and three or four weeks out, got offered up for Welbeck.
     """
+    p.back_est = False
     events = upcoming_events(snap)
     if not events:
         return None, 0
-    nxt = events[0].get("id")
     p_next = play_next(p)
     if p_next >= 0.75:
         return None, 0
+    today = today or date.today()
     back = parse_return_date(p.news, today)
-    horizon = events[:HORIZON_GWS]
     if back is None:
         if p_next > 0:
-            return nxt, 0          # a doubt, not an absence
-        return None, len(horizon)
-    for i, e in enumerate(horizon):
-        dl = (e.get("deadline_time") or "")[:10]
-        if dl and dl >= back.isoformat():
-            return e.get("id"), i
-    return None, len(horizon)
+            return events[0].get("id"), 0      # a doubt, not an absence
+        back = _iso(((overrides or {}).get("return") or {}).get(p.full_name))
+        if back is None or back <= today:
+            # Not a minute all season and no date: nothing to estimate from.
+            if getattr(p, "season_minutes", 0) <= 0:
+                return None, len(events)
+            back = estimate_return(p, today)
+            p.back_est = True
+    left = max(len(events), SEASON_GWS - current_event(snap))
+    first = events[0].get("id") or 0
+    missed, last = None, None
+    for i, e in enumerate(events):
+        dl = _iso(e.get("deadline_time"))
+        if dl is None:
+            continue
+        last = (i, dl)
+        if dl >= back:
+            missed = i
+            break
+    if missed is None:                         # past the listed fixtures
+        if last is None:
+            missed = max(1, round((back - today).days / 7))
+        else:
+            missed = last[0] + max(1, -(-(back - last[1]).days // 7))
+    missed = max(missed, 1)                    # FPL says 0% for the next one
+    if missed >= left:
+        return None, left
+    return first + missed, missed
 
 
 def play_next(p: Player) -> float:
@@ -236,6 +324,9 @@ def enrich(players: list[Player], snap: dict) -> None:
     draft_by_id = {e["id"]: e for e in (snap.get("draft") or {}).get("elements", [])}
     classic_by_code = {e.get("code"): e for e in (snap.get("classic") or {}).get("elements", [])}
     events = upcoming_events(snap)
+    weeks_left = max(0, SEASON_GWS - gw)      # not len(events): may be truncated
+    _set_tail(weeks_left)
+    overrides = load_overrides()
 
     for p in players:
         e = draft_by_id.get(p.draft_id, {})
@@ -336,7 +427,7 @@ def enrich(players: list[Player], snap: dict) -> None:
             p.proj_fit = p.proj_week = p.exp_minutes = 0.0
             p.play_next = 0.0
 
-        p.back_gw, p.misses = return_gw(p, snap)
+        p.back_gw, p.misses = return_gw(p, snap, overrides=overrides)
 
     # Who plays when a regular is out: his starts go to the next man up,
     # week by week, before the weekly projections are built.
@@ -345,17 +436,19 @@ def enrich(players: list[Player], snap: dict) -> None:
     for p in players:
         p.weeks = weekly_projection(p, events)
         p.proj_horizon = sum(p.weeks)
-        # Long-run, when-fit value for the tail and the core list. A man out
-        # with no return date is worth half: he will probably be back, but
-        # nobody knows when.
-        long_out = p.misses >= HORIZON_GWS and p.back_gw is None
-        scale = 0.0 if p.left else (0.5 if long_out else 1.0)
+        # Share of the weeks after the horizon he is available for.
+        tail_missed = max(0, p.misses - HORIZON_GWS)
+        avail = 0.0 if p.left else \
+            max(0.0, 1.0 - tail_missed / _TAIL["weeks"]) if _TAIL["weeks"] else 1.0
 
         # Quality when he plays: in-season points per 90 (xG-adjusted)
         # blended with what the preseason model expected per full game, so a
         # handful of weeks can't overturn a proven player's level.
         nineties = p.season_minutes / 90.0
-        prior90 = (p.proj / WEEKS_IN_SEASON / max(0.45, 0.30 + 0.70 * p.start_pct)) \
+        # p.proj = full-season points x (0.30 + 0.70 x start_pct), and
+        # start_pct is cut to almost nothing when he is hurt. Divide by exactly
+        # that factor, or an injury reads as a drop in quality.
+        prior90 = (p.proj / WEEKS_IN_SEASON / (0.30 + 0.70 * p.start_pct)) \
             if p.proj > 0 else 0.0
         if prior90 > 0 and p.p90 > 0:
             wq = nineties / (nineties + PRIOR_GAMES)
@@ -368,22 +461,34 @@ def enrich(players: list[Player], snap: dict) -> None:
         role_long = 0.5 * p.role_rate + 0.5 * season_av
         role_core = max(p.role_rate, season_av)
         bench = getattr(p, "bench_est", 0.0)
+        # asset:      worth per week when fit. Injuries and bans never touch it.
+        # asset_now:  the same on his role right now, for a man coming in.
+        # proj_long:  asset scaled by availability after the horizon.
         if p.season_minutes > 0:
-            p.proj_long = scale * p.quality90 * _fit_mins(role_long, bench) / 90.0
-            p.core_value = scale * p.quality90 * _fit_mins(role_core, bench) / 90.0
+            p.asset = p.quality90 * _fit_mins(role_long, bench) / 90.0
+            p.asset_now = p.quality90 * _fit_mins(p.role_rate, bench) / 90.0
+            p.core_value = p.quality90 * _fit_mins(role_core, bench) / 90.0
         else:                                 # no minutes yet: preseason only
-            p.proj_long = p.core_value = scale * p.proj_fit
+            p.asset = p.asset_now = p.core_value = p.proj_fit
+        if p.left:
+            p.asset = p.asset_now = p.core_value = 0.0
+        p.proj_long = avail * p.asset
+        p.out_for_season = p.left or (
+            p.misses > 0 and (p.back_gw is None or p.misses >= SEASON_OVER * max(1, weeks_left)))
+        p.never_drop = p.full_name in overrides["never_drop"]
         p.role_core = role_core
 
-    # Core: the best players at each position by quality when he plays,
-    # among those who start when fit.
+    # Core: the best at each position by quality when he plays, plus the
+    # highest scorers so far (points on the board need no model), among those
+    # who start when fit.
     for p in players:
         p.core = False
     for pos, n in CORE_N.items():
         g = sorted((p for p in players if p.pos == pos and not p.left
                     and p.role_core >= CORE_MIN_ROLE and p.season_minutes >= 270),
                    key=lambda p: p.quality90, reverse=True)
-        for p in g[:n]:
+        by_pts = sorted(g, key=lambda p: p.season_points, reverse=True)
+        for p in g[:n] + by_pts[:n]:
             p.core = p.core_value > 0
 
 
@@ -483,7 +588,7 @@ def squad_value(squad: list[Player], horizon: int = HORIZON_GWS) -> float:
         cands = [((p.weeks[k] if k < len(p.weeks) else 0.0), p.pos, p.draft_id)
                  for p in squad]
         total += w * lineup(cands)[0]
-    return total + TAIL_WEIGHT * _tail(squad)
+    return total + _TAIL["w"] * _tail(squad)
 
 
 def _tail(squad) -> float:
@@ -493,7 +598,7 @@ def _tail(squad) -> float:
 
 def _norm() -> float:
     """Total weight of the horizon plus the tail, to turn values per week."""
-    return sum(_weights()) + TAIL_WEIGHT
+    return sum(_weights()) + _TAIL["w"]
 
 
 def _filler(pos: str, free: list[Player] | None, horizon: int = HORIZON_GWS):
@@ -527,26 +632,55 @@ def drop_costs(squad: list[Player], free: list[Player] | None = None) -> dict[in
             for p in squad}
 
 
-def drop_order(squad: list[Player], cost: dict[int, float]) -> list[Player]:
-    """Squad cheapest-to-lose first, near-ties going to the weaker player.
-    Core players always come last: they are not drop candidates."""
-    core = [p for p in squad if getattr(p, "core", False)]
-    left, out = [p for p in squad if p not in core], []
-    while left:
-        lo = min(cost.get(p.draft_id, 0.0) for p in left)
-        near = [p for p in left if cost.get(p.draft_id, 0.0) <= lo + NEAR_TIE]
-        pick = min(near, key=lambda p: (p.proj_fit, sum(p.weeks), p.role_rate))
-        out.append(pick)
-        left.remove(pick)
-    return out + sorted(core, key=lambda p: getattr(p, "proj_long", 0.0))
+def raw90(p) -> float:
+    """Plain points per 90 this season, no modelling."""
+    m = getattr(p, "season_minutes", 0) or 0
+    return p.season_points / m * 90.0 if m > 0 else 0.0
+
+
+def can_replace(new, old) -> tuple[bool, str]:
+    """May `new` take `old`'s roster spot? The keep rule, in one place.
+
+    Yes if `old` has left the league or is done for the season. Otherwise
+    `new` must be the clearly better player when both are fit, and must not
+    be behind on both plain season points and points per 90 (unless `old`
+    has lost his place). Returns (allowed, why not).
+    """
+    if old.left:
+        return True, ""
+    if getattr(old, "never_drop", False):
+        return False, f"{old.name} is on your never-drop list"
+    if getattr(old, "out_for_season", False):
+        return True, ""
+    val = 0.5 * (new.asset + new.asset_now)
+    core = getattr(old, "core", False)
+    held = old.core_value if core else old.asset
+    if val < held * (CORE_MARGIN if core else KEEP_MARGIN):
+        return False, f"{old.name} is worth more when fit ({held:.1f} vs {val:.1f}/wk)"
+    if old.role_rate >= 0.5 and new.season_points < old.season_points \
+            and raw90(new) < raw90(old):
+        return False, (f"{old.name} has outscored him "
+                       f"({old.season_points:.0f} pts to {new.season_points:.0f})")
+    return True, ""
+
+
+def drop_order(squad: list[Player], cost: dict[int, float] | None = None) -> list[Player]:
+    """Who to let go first: men who left or are done for the season, then the
+    least valuable when fit. Core and never-drop players come last. A short
+    injury or ban moves nobody up this list."""
+    def key(p):
+        gone = p.left or getattr(p, "out_for_season", False)
+        safe = getattr(p, "never_drop", False) or (getattr(p, "core", False) and not gone)
+        return (safe, not gone, p.asset)
+    return sorted(squad, key=key)
 
 
 def drop_reason(p: Player) -> str:
     """One short line on why this is the man to let go."""
     if p.left:
         return "left the league"
-    if p.misses >= HORIZON_GWS:
-        return "out, no return date" if p.back_gw is None else f"out until GW{p.back_gw}"
+    if getattr(p, "out_for_season", False):
+        return "out for the season" if p.back_gw is None else f"out until GW{p.back_gw}"
     bits = []
     note = getattr(p, "role_note", "")
     if note:
@@ -554,7 +688,7 @@ def drop_reason(p: Player) -> str:
     elif p.recent_n >= 3 and p.recent_starts / p.recent_n < 0.6:
         bits.append(f"started {p.recent_starts} of last {p.recent_n} when fit")
     if p.misses:
-        bits.append(f"misses {p.misses}, back GW{p.back_gw}")
+        bits.append(f"misses {p.misses}, back {'around ' if getattr(p, 'back_est', False) else ''}GW{p.back_gw}")
     bits.append(f"{p.proj_fit:.1f}/wk fit")
     return ", ".join(bits)
 
@@ -584,14 +718,17 @@ def waiver_targets(players: list[Player], owned: set[int], my_ids: set[int],
     each of the next HORIZON_GWS weeks with and without the swap, adds the
     long-run tail at when-fit rates, and keeps the drop that loses least.
 
-    A core player (see CORE_N) is never the drop unless the man coming in is
-    better over the long run by CORE_MARGIN, however many games he is
-    banned or injured for. Near-ties keep the better player when fit.
+    Only drops that pass the keep rule (can_replace) are considered, so for
+    most free agents most weeks the honest answer is "hold": drop is None
+    and drop_why says who is better. The one exception is cover: if you can't
+    field the minimum at a position next gameweek, your least valuable
+    non-core player there may go for someone who plays.
 
     gain       points per week, horizon and tail together
     gain_short the same over the next HORIZON_GWS weeks only
     gain_next  next gameweek alone
     drop       the Player to let go, drop_why the reason
+    rec        True if the claim is worth making (MIN_CLAIM_GAIN or more)
     """
     pinned = pinned or set()
     my_squad = [p for p in players if p.draft_id in my_ids]
@@ -608,40 +745,47 @@ def waiver_targets(players: list[Player], owned: set[int], my_ids: set[int],
                 for p in squad]
     base_week = [lineup(week_cands(my_squad, k))[0] for k in range(len(weights))]
     base_short = sum(w * v for w, v in zip(weights, base_week))
-    base_tail = TAIL_WEIGHT * _tail(my_squad)
+    base_tail = _TAIL["w"] * _tail(my_squad)
 
     by_pos: dict[str, list[Player]] = {}
     for p in my_squad:
         by_pos.setdefault(p.pos, []).append(p)
 
+    # Positions you can't field the minimum at next gameweek.
+    short_of, cover_drop = {}, {}
+    for pos, (lo, _) in FORMATION.items():
+        g = by_pos.get(pos, [])
+        short_of[pos] = sum(1 for q in g if q.weeks and q.weeks[0] > 0) < lo
+        soft = [q for q in g if not q.core and not q.never_drop]
+        if soft:
+            cover_drop[pos] = min(soft, key=lambda q: q.asset)
+
     out = []
     for p in free:
-        best, blocked = None, False
-        if my_squad and (any(v > 0 for v in p.weeks) or p.proj_long > 0):
-            opts = []
-            for x in by_pos.get(p.pos, []):
-                if getattr(x, "core", False) and \
-                        getattr(p, "core_value", p.proj_long) < \
-                        getattr(x, "core_value", x.proj_long) * CORE_MARGIN:
-                    blocked = True
-                    continue
-                trial = [q for q in my_squad if q is not x] + [p]
-                wk = [lineup(week_cands(trial, k))[0] for k in range(len(weights))]
-                short = sum(w * v for w, v in zip(weights, wk)) - base_short
-                total = short + TAIL_WEIGHT * _tail(trial) - base_tail
-                opts.append((total, short, wk[0] - base_week[0], x))
-            if opts:
-                # Near-ties (typically two bench players, both costing almost
-                # nothing) go to keeping the better player when fit.
-                top = max(o[0] for o in opts)
-                near = [o for o in opts if o[0] >= top - NEAR_TIE * norm]
-                best = min(near, key=lambda o: (o[3].proj_long, sum(o[3].weeks)))
-        if best:
-            total, short, nxt, drop = best
+        opts, blocks = [], []
+        mates = by_pos.get(p.pos, [])
+        for x in mates:
+            ok, why_not = can_replace(p, x)
+            if not ok and short_of[p.pos] and p.weeks and p.weeks[0] > 0 \
+                    and x is cover_drop.get(p.pos):
+                ok = True
+            if not ok:
+                blocks.append((x.asset, why_not))
+                continue
+            trial = [q for q in my_squad if q is not x] + [p]
+            wk = [lineup(week_cands(trial, k))[0] for k in range(len(weights))]
+            short = sum(w * v for w, v in zip(weights, wk)) - base_short
+            total = short + _TAIL["w"] * _tail(trial) - base_tail
+            opts.append((total, short, wk[0] - base_week[0], x))
+        if opts:
+            # Near-ties go to keeping the better player when fit.
+            top = max(o[0] for o in opts)
+            near = [o for o in opts if o[0] >= top - NEAR_TIE * norm]
+            total, short, nxt, drop = min(near, key=lambda o: (not o[3].left, o[3].asset))
             why = drop_reason(drop)
         else:
-            total, short, nxt, drop = -norm * repl.get(p.pos, 0.0), 0.0, 0.0, None
-            why = f"every {p.pos} you own is core" if blocked else ""
+            total, short, nxt, drop = 0.0, 0.0, 0.0, None
+            why = min(blocks)[1] if blocks else ""
         confidence = p.role_rate * p.chance
         out.append({
             "p": p,
@@ -653,6 +797,7 @@ def waiver_targets(players: list[Player], owned: set[int], my_ids: set[int],
             "replaces": repl.get(p.pos, 0.0),
             "drop": drop,
             "drop_why": why,
+            "rec": drop is not None and total / norm >= MIN_CLAIM_GAIN,
             "confidence": confidence,
             "pinned": p.draft_id in pinned,
         })
@@ -660,8 +805,8 @@ def waiver_targets(players: list[Player], owned: set[int], my_ids: set[int],
     # Pinned players sort to the top regardless of score, because a long shot
     # you want first still costs nothing: if he is gone the claim falls through
     # to the next one on the list.
-    out.sort(key=lambda d: (d["pinned"], d["drop"] is not None, d["gain"],
-                            d["gain_next"]), reverse=True)
+    out.sort(key=lambda d: (d["pinned"], d["rec"], d["gain"], d["p"].asset),
+             reverse=True)
     return out
 
 
@@ -669,9 +814,6 @@ def drop_candidates(players: list[Player], my_ids: set[int],
                     owned: set[int] | None = None) -> list[Player]:
     """Your own squad, cheapest to lose first.
 
-    Ordered by what each player is worth to your lineup over the horizon,
-    so a bench player goes before a starter serving a two-match ban.
+    Same order the board uses (drop_order): value when fit, core last.
     """
-    mine = [p for p in players if p.draft_id in my_ids]
-    free = [p for p in players if owned is not None and p.draft_id not in owned]
-    return drop_order(mine, drop_costs(mine, free or None))
+    return drop_order([p for p in players if p.draft_id in my_ids])

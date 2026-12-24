@@ -24,11 +24,17 @@ to submit them. Three ways to look at it:
 
 ### How a claim is scored
 
-- **Gain** = points your best XI adds per week: the next 6 GWs week by week
-  (injuries, bans, fixtures, doubles and blanks), plus the 10 weeks after at
-  each player's when-fit rate. A drop is permanent, so that tail matters.
-- **Drop** is chosen per claim: every same-position player you own is tried,
-  and the one that costs least goes. Near-ties keep the better player.
+- **The keep rule** comes first: you never give up the better player for the
+  worse one. A free agent has to be 15% better (25% for core players) *when both
+  are fit* than the man he replaces. Injuries and bans never count against a
+  player you own unless he left the league or is out for most of what's left of the season.
+  If nobody passes, the board says **hold** and why.
+- **Gain** = points your best XI adds per week from now to the end of the
+  season: the next 6 GWs week by week, then everyone's when-fit rate.
+- **No return date?** FPL often writes "Unknown return date". The board uses a
+  typical recovery time for that injury (`INJURY_WEEKS` in season.py), shown as
+  an estimate. If you know better, put the date in `overrides.json`, which also
+  has a `never_drop` list. Edit it right on github.com.
 - **Why he missed games** (`role.py`). Every recent week is classified from
   the match data: a red card means the next blank weeks are a ban; going off
   early then missing games means injured; a regular who missed games and then
@@ -44,8 +50,8 @@ to submit them. Three ways to look at it:
   the teammates at his position who are most likely to replace him (judged by
   who got the minutes most recently). That's how Gomes's chance of starting
   rises with Goretzka injured.
-- **Core**: the top 6 GK / 20 DEF / 20 MID / 10 FWD in the league by quality
-  when they play (points per 90 with xG/xA, blended with the preseason
+- **Core**: the top 6 GK / 20 DEF / 20 MID / 10 FWD in the league by total
+  points or by quality when they play (points per 90 with xG/xA, blended with the preseason
   projection), among players who start when fit over the season. Never offered
   as a drop unless the claim is 25%+ better on the same measure. Bench cameos
   while FPL has a player flagged, or straight after he went off at half-time,
@@ -57,7 +63,7 @@ to submit them. Three ways to look at it:
 of 10") and searches every other squad for 1-for-1 swaps and 2-for-2 swaps
 across two positions (Draft trades keep both teams at 2/5/5/3, so that's how
 midfield depth buys a striker). Both sides are scored with the same best-XI
-model as claims; ideas that hurt the other manager are dropped, core players
+model as claims; ideas that hurt the other manager or bring back less value than you give are dropped, core players
 only go out for someone better, and asking for a manager's best player in a
 two-for-one-quality deal is labelled a long shot.
 - **Players who left the league** never appear as claims.

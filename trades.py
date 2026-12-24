@@ -39,6 +39,15 @@ TOP = 15
 # pts/wk) than the best one you'd give, the trade is marked as a long shot.
 STAR_GAP = 0.8
 
+# The keep rule for trades: what comes in must be worth at least what goes
+# out, when everyone is fit. Without it a good player's injury (or a quirk of
+# who makes the XI) makes giving him away look like a gain.
+VALUE_BACK = 1.0
+
+
+def _asset(p) -> float:
+    return getattr(p, "asset", getattr(p, "proj_long", 0.0))
+
 
 def _cv(p) -> float:
     return getattr(p, "core_value", getattr(p, "proj_long", 0.0))
@@ -142,6 +151,12 @@ def suggest(players, owners: dict[int, int], my_ids: set[int],
         def score(give, get):
             if not _keeps_core(give, get):
                 return
+            if any(getattr(a, "never_drop", False) for a in give):
+                return
+            if any(getattr(b, "out_for_season", False) for b in get):
+                return
+            if sum(map(_asset, get)) < VALUE_BACK * sum(map(_asset, give)):
+                return
             ids_g = {p.draft_id for p in give}
             ids_r = {p.draft_id for p in get}
             new_me = [p for p in mine if p.draft_id not in ids_g] + list(get)
@@ -178,7 +193,14 @@ def suggest(players, owners: dict[int, int], my_ids: set[int],
                 score((a1, a2), (b1, b2))
 
         # Best few per manager, fair ones first, no player offered twice.
-        cands.sort(key=lambda c: (c[1] >= FAIR, c[0] + 0.5 * min(c[1], 0)), reverse=True)
+        # fair ones first, and among those the ones that upgrade a weak position.
+        weak = {n["pos"]: n["rank"] for n in needs if n["rank"] > n["of"] / 2}
+
+        def helps_need(give, get):
+            return max((weak[b.pos] for b in get if b.pos in weak and any(
+                a.pos == b.pos and _asset(b) > _asset(a) + 0.4 for a in give)), default=0)
+        cands.sort(key=lambda c: (c[1] >= FAIR, c[4] <= STAR_GAP, helps_need(c[2], c[3]),
+                                  c[0] + 0.5 * min(c[1], 0)), reverse=True)
         used = set()
         kept = 0
         for dm, dt, give, get, star in cands:
@@ -216,6 +238,8 @@ def suggest(players, owners: dict[int, int], my_ids: set[int],
     def key(t):
         worst = max((need_rank.get(p, 0) for p in t["fixes"]), default=0)
         realistic = t["fair"] in ("win-win", "fair")
-        return (realistic, t["you"] + 0.05 * worst)
+        # Trades that fix a below-average position come first: that is the
+        # reason to trade at all.
+        return (realistic, worst > len(teams) / 2, t["you"] + 0.05 * worst)
     out.sort(key=key, reverse=True)
     return {"needs": needs, "trades": out[:TOP]}

@@ -533,7 +533,7 @@ def main() -> None:
         if args.report:
             from season import waiver_targets, drop_candidates
             tg = waiver_targets(players, owned, mine_now)
-            print(f"\n  TOP WAIVER TARGETS  (gain = pts/week over your weakest starter)")
+            print(f"\n  TOP WAIVER TARGETS  (gain = pts/week for your best XI; hold = keep who you have)")
             print("  " + "-" * 74)
             print(f"  {'#':<3}{'player':<20}{'pos':<5}{'tm':<5}"
                   f"{'pts/wk':>7}{'start':>7}{'form':>6}{'gain':>7}")
@@ -541,7 +541,8 @@ def main() -> None:
                 p = t["p"]
                 print(f"  {i:<3}{p.name:<20.20}{p.pos:<5}{p.team_short:<5}"
                       f"{p.proj_week:>7.1f}{p.start_rate:>6.0%}{p.form:>6.1f}"
-                      f"{t['gain']:>+7.1f}")
+                      f"{t['gain']:>+7.1f}  "
+                      + (f"drop {t['drop'].name}" if t["rec"] else "hold"))
             print(f"\n  YOUR SQUAD, weakest first")
             print("  " + "-" * 74)
             for p in drop_candidates(players, mine_now, owned):
